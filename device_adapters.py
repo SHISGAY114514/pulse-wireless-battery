@@ -9,6 +9,7 @@ import mchose_proto
 import mchose_headset_proto
 import keyboard_proto
 import logitech_proto
+import zowie_ew
 from device_identity import device_key, kind_of
 from standard_hid import read as read_standard
 
@@ -24,6 +25,31 @@ def standard_status(interfaces):
             detail=sample.detail,
         )
     return None
+
+
+def read_zowie_ew(items, group):
+    row = ds.Reading(
+        "zowie-ew:" + device_key(group), "ZOWIE EW 接收器", "无线游戏鼠标",
+        items[0].vid_pid, receiver=True, kind="mouse", protocol="zowie-ew",
+        connection="2.4G 无线", verification="卓威 Setting to Share 协议；U2-EW + 8020 已实机读取",
+    )
+    try:
+        status = zowie_ew.read_status(items)
+        row.online = status.connected
+        if not status.connected:
+            row.message = "鼠标离线或休眠，移动鼠标后刷新"
+        elif status.model_byte != zowie_ew.U2_MODEL_BYTE:
+            row.message = f"EW 接收器连接的型号 0x{status.model_byte:02X} 尚未适配"
+        else:
+            row.model, row.name = "U2-EW", "ZOWIE U2-EW"
+            row.level = row.raw_level = status.level
+            row.charging, row.voltage = status.charging, status.voltage
+            row.source = "EW 接收器回报的鼠标电量"
+            row.message = "正在充电" if status.charging else "未充电"
+    except (hw.HidError, OSError) as exc:
+        row.message = "EW 接收器已连接，暂未取得有效电量"
+        row.attempts.append(str(exc))
+    return row
 
 
 def vendor_candidate(interfaces):
@@ -84,7 +110,7 @@ def read_generic(interfaces, group):
     return row
 
 
-def read_mchose_headset(items, group):
+def read_mchose_headset(items, group, notifications=None):
     row = ds.Reading(
         "mchose-headset:" + device_key(group), "MCHOSE V9 Turbo+", "无线游戏耳机",
         "3837:600A", receiver=True, kind="headset", protocol="mchose-headset",
@@ -92,20 +118,28 @@ def read_mchose_headset(items, group):
         verification="官方 M HUB 电量协议；3837:600A 本机实测",
     )
     row.attempts = ["FF90 / Report 55，仅发送电量查询 65 01；6008 灯光底座不参与读取"]
+    row.checked_at = time.time()
     try:
         status = mchose_headset_proto.read_status(items)
-        row.level, row.raw_level = status.level, status.level
-        row.online, row.charging = status.online, status.charging
-        if status.online:
-            row.source = "迈从耳机设备电量"
-            row.message = "正在充电" if status.charging else "已充满" if status.full else "已读取电量"
-            row.sampled_at = time.time()
-        else:
-            row.source, row.message = "耳机未在线", "耳机休眠或未连接"
+        received = time.time()
+        apply_headset_status(row, status, received)
+        if notifications:
+            notifications.record_reply(row.key, received, status)
     except hw.HidError as exc:
         row.source, row.message = "耳机电量暂不可用", "接收器已连接，暂未取得有效电量"
         row.attempts.append(str(exc))
     return row
+
+
+def apply_headset_status(row, status, received):
+    row.level = row.raw_level = status.level
+    row.online, row.charging = status.online, status.charging
+    row.sampled_at, row.stale = received, False
+    if status.online:
+        row.source = "迈从耳机设备电量"
+        row.message = "正在充电" if status.charging else "已充满" if status.full else "已读取电量"
+    else:
+        row.source, row.message = "耳机未在线", "耳机休眠或未连接"
 
 
 def read_mchose(items, group, cache):

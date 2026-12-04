@@ -20,6 +20,12 @@ PULSE 基于 [yszyszysz233/2.4G-battery-viewer](https://github.com/yszyszysz233/
 
 [第三方许可全文](docs/THIRD_PARTY_LICENSES.txt) 完整保留 Pillow 12.3.0 官方安装包的 `licenses/LICENSE`，包含 Pillow 和附带库的声明，随源码、独立 EXE 与便携 ZIP 分发。构建时还将实际安装的 Pillow 分发元数据及其许可目录收入 EXE，保留该次构建使用版本的完整许可。
 
+## 设备外观素材
+
+`assets/devices/zowie-u2-ew.png` 参照卓威官方 U2-EW 顶视图生成，按对称外壳修正轮廓。产品设计、品牌名称与标识的权利归 BenQ / ZOWIE。[设备图片说明](docs/DEVICE_ARTWORK.md)
+
+`assets/devices/zowie-ec2-dw.png` 依据卓威官方 EC2-DW 产品外观，通过图像工具制作适合本界面的材质与灯光表现。它是经过风格化处理的设备示意图，非新增官方摄影素材；产品设计、品牌名称及标识的权利仍归 BenQ / ZOWIE。参考链接与制作提示见 [设备图片说明](docs/DEVICE_ARTWORK.md)。
+
 ## 协议研究参考
 
 - [yleshchuk/zowie-battery](https://github.com/yleshchuk/zowie-battery)：EC-CW 系列的协议说明；该项目声明 GPL-3.0-or-later。PULSE 没有复制其运行代码或通用电压曲线。

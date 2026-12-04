@@ -10,6 +10,8 @@ import mchose_headset_proto as proto
 import device_discovery as discovery
 import device_adapters as adapters
 import resident_app
+from headset_notifications import HeadsetNotifications, BatteryListener
+from readings import Reading
 from test_discovery import iface
 
 
@@ -25,6 +27,18 @@ def reply(level=100, state=2):
 
 
 class V9Tests(unittest.TestCase):
+    def test_timed_out_write_can_still_receive_hardware_notification(self):
+        dev = MagicMock()
+        dev.__enter__.return_value = dev
+        dev.value_caps.return_value = [NS(ReportID=0x55)]
+        dev.button_caps.return_value = []
+        dev.write_output.side_effect = hw.HidError("HID 输出超时")
+        dev.read_input.side_effect = [proto.BATTERY_QUERY, reply(100, 3)]
+        with patch.object(proto, "serialized", return_value=nullcontext()), \
+                patch.object(hw, "HidDevice", return_value=dev):
+            self.assertEqual(proto.read_status([interface()]), proto.Status(100, True, True))
+        dev.write_output.assert_called_once()
+
     def test_actual_capture_and_charge_state_semantics(self):
         self.assertEqual(proto.parse_reply(reply()), proto.Status(100, True, False))
         self.assertEqual(proto.parse_reply(reply(0)), proto.Status(0, True, False))
@@ -71,7 +85,7 @@ class V9Tests(unittest.TestCase):
         dev.read_input.side_effect = [proto.BATTERY_QUERY, b"\x55\x11" + bytes(62), reply(73, 3)]
         with patch.object(proto, "serialized", return_value=nullcontext()), patch.object(hw, "HidDevice", return_value=dev):
             self.assertEqual(proto.read_status([interface()]), proto.Status(73, True, True))
-        dev.write_output.assert_called_once_with(bytes.fromhex("55 65 01").ljust(64, b"\0"), use_hidd=False, timeout_ms=800)
+        dev.write_output.assert_called_once_with(bytes.fromhex("55 65 01").ljust(64, b"\0"), use_hidd=False, timeout_ms=2000)
         dev.set_feature_report.assert_not_called()
         self.assertEqual(dev.read_input.call_count, 3)
 
@@ -123,6 +137,66 @@ class V9Tests(unittest.TestCase):
             row.stale, row.present = stale, present
             bits = tray.wnd_proc(None, tray.messages["status"], 0, 0)
             self.assertEqual(bool(bits & 16), expected)
+
+
+class V9NotificationTests(unittest.TestCase):
+    def setUp(self):
+        self.notifications = HeadsetNotifications()
+        self.listener = BatteryListener("ff90-path")
+        self.key = "mchose-headset:test"
+        self.notifications.listeners[self.key] = self.listener
+
+    def row(self, started=5):
+        return Reading(self.key, "V9", "耳机", "3837:600A", protocol="mchose-headset",
+                       receiver=True, checked_at=started)
+
+    def test_dock_changes_while_out_stalls_and_no_new_timestamp_on_timeout(self):
+        row = self.row()
+        for tick in (10, 20, 30):
+            self.listener.record(tick, proto.parse_reply(reply(100, 3)))
+            self.assertEqual(self.notifications.merge([row]), [row])
+            self.assertTrue(row.online and row.charging)
+            self.assertFalse(row.stale)
+            self.listener.record(tick + 1, proto.parse_reply(reply(255, 0x1A)))
+            self.notifications.merge([row])
+            self.assertFalse(row.online)
+            self.assertIsNone(row.level)
+            self.listener.record(tick + 2, proto.parse_reply(reply(99, 2)))
+            self.notifications.merge([row])
+            self.assertEqual((row.level, row.charging), (99, False))
+        failed = self.row(35)
+        self.notifications.merge([failed])
+        self.assertEqual((failed.level, failed.sampled_at, failed.stale), (99, 32, False))
+        self.assertIs(failed.online, True)
+        self.assertIs(failed.charging, False)
+        self.assertEqual(self.notifications.merge([failed]), [])
+
+    def test_sleep_from_query_supersedes_older_push_and_different_receiver(self):
+        self.listener.record(10, proto.Status(100, True, True))
+        self.notifications.record_reply(self.key, 12, proto.Status(None, False, None))
+        self.listener.record(11, proto.Status(50, True, False))
+        failed = self.row(14)
+        self.notifications.merge([failed])
+        self.assertIsNone(failed.level)
+        self.assertIs(failed.online, False)
+        other = self.row()
+        other.key += "-different"
+        self.assertEqual(self.notifications.merge([other]), [])
+        self.assertIsNone(other.level)
+
+    def test_disconnect_pause_and_replacement_discard_old_source(self):
+        with patch.object(BatteryListener, "start") as start, patch.object(BatteryListener, "is_alive", return_value=True):
+            dev = interface()
+            for group in ({"V9": [dev]}, {}, {"V9": [dev]}):
+                self.notifications.sync(group)
+            self.assertEqual(start.call_count, 2)
+            self.assertTrue(self.listener.stop_event.is_set())
+            self.notifications.set_enabled(False)
+            self.assertFalse(self.notifications.listeners)
+            self.notifications.sync({"V9": [dev]})
+            self.assertFalse(self.notifications.listeners)
+            self.notifications.set_enabled(True)
+            self.assertEqual(start.call_count, 3)
 
 
 class TimedOutputTests(unittest.TestCase):

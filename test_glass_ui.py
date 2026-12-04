@@ -11,8 +11,12 @@ import unittest
 from unittest.mock import patch
 
 from modern_ui import Dashboard
+from glass_view import INK, device_art_variant
+from headset_notifications import BatteryListener, HeadsetNotifications
+from mchose_headset_proto import parse_reply
 from readings import Reading
 import tray_common as tc
+import zowie_profiles
 
 
 class GlassDashboardTests(unittest.TestCase):
@@ -110,6 +114,58 @@ class GlassDashboardTests(unittest.TestCase):
         self.assertIn("%", self.texts())
         self.assertIn("上次电量 · 非当前值", self.texts())
         self.assertIn("非当前值", self.texts())
+
+    def test_v9_battery_card_keeps_reported_percentage_across_poll_timeouts(self):
+        key = "mchose-headset:v9"
+        listener = BatteryListener("ff90-path")
+        self.view.notifications = HeadsetNotifications()
+        self.view.notifications.listeners[key] = listener
+        listener.record(10, parse_reply(bytes.fromhex("55 65 64 03").ljust(64, b"\0")))
+        for checked_at in (15, 75, 600):
+            row = self.reading(key, "headset", protocol="mchose-headset", checked_at=checked_at)
+            self.view.rows = [row]
+            self.view.merge_headset_reports(self.view.rows)
+            self.view.draw()
+            self.assertEqual(row.sampled_at, 10)
+            labels = self.texts()
+            self.assertIn("%", labels)
+            self.assertIn("正在充电", labels)
+            self.assertFalse(any("非当前值" in label for label in labels))
+            canvas = self.view.c
+            colors = [canvas.itemcget(item, "fill") for item in canvas.find_all()
+                      if canvas.type(item) == "text" and canvas.itemcget(item, "text") == "100"]
+            self.assertEqual(colors, [INK])
+
+    def test_ec2_dw_art_requires_the_exact_resolved_zowie_model(self):
+        for model in zowie_profiles.MODEL_CHOICES:
+            with self.subTest(model=model):
+                row = self.reading("receiver", protocol="zowie", model=model)
+                row.usb_id = "04A5:800A"
+                expected = "zowie-ec2-dw" if model == "EC2-DW" else None
+                self.assertEqual(device_art_variant(row), expected)
+        for model, protocol, kind in (("", "zowie", "mouse"), ("EC2", "zowie", "mouse"),
+                                       ("EC2DW", "zowie", "mouse"), ("EC2-DW", "hid", "mouse"),
+                                       ("EC2-DW", "zowie", "headset")):
+            with self.subTest(model=model, protocol=protocol, kind=kind):
+                row = self.reading("receiver", kind, protocol=protocol, model=model)
+                row.name = "ZOWIE EC2-DW"
+                row.usb_id = "04A5:800A"
+                self.assertIsNone(device_art_variant(row))
+
+    def test_cards_forward_product_art_per_receiver_and_refresh_after_model_change(self):
+        first = self.reading("first", protocol="zowie", model="EC2-DW")
+        second = self.reading("second", protocol="zowie", model="EC3-DW")
+        third = self.reading("third", "headset")
+        self.view.rows = [first, second, third]
+        with patch.object(self.view.renderer, "device", wraps=self.view.renderer.device) as render:
+            self.view.draw()
+            self.assertEqual([call.kwargs["variant"] for call in render.call_args_list],
+                             ["zowie-ec2-dw", None, None])
+            first.model, second.model = "auto", "EC2-DW"
+            render.reset_mock()
+            self.view.draw()
+            self.assertEqual([call.kwargs["variant"] for call in render.call_args_list],
+                             [None, "zowie-ec2-dw", None])
 
     def test_keyboard_focus_draws_indicator_and_activates_navigation(self):
         self.assertEqual(self.view._focus_step(1), "break")

@@ -7,7 +7,9 @@ a = Analysis(
     ['pulse_app.py'],
     pathex=[],
     binaries=[],
-    datas=[('pulse.ico', '.'), ('docs/THIRD_PARTY_LICENSES.txt', 'docs')]
+    datas=[('pulse.ico', '.'), ('docs/THIRD_PARTY_LICENSES.txt', 'docs'),
+           ('assets/devices/zowie-ec2-dw.png', 'assets/devices'),
+           ('assets/devices/zowie-u2-ew.png', 'assets/devices')]
           + copy_metadata('Pillow'),
     hiddenimports=[],
     hookspath=[],

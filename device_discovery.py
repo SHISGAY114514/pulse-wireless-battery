@@ -19,6 +19,7 @@ import keyboard_proto
 import logitech_proto
 import darkrim_proto
 import receiver_protocols
+import zowie_ew
 import aula_proto
 from device_identity import physical_groups, device_key, kind_of as kind_of
 from standard_hid import (
@@ -189,11 +190,13 @@ def read_aula(items, group, session, cfg):
 
 
 ADAPTERS = (
+    Adapter("zowie-ew", zowie_ew.matches,
+            lambda items, group, session, cfg: [adapters.read_zowie_ew(items, group)]),
     Adapter("zowie", _zowie, read_zowie),
     Adapter("edifier", _edifier, read_edifier),
     Adapter(
         "mchose-headset", mchose_headset_proto.matches,
-        lambda items, group, session, cfg: [adapters.read_mchose_headset(items, group)],
+        lambda items, group, session, cfg: [adapters.read_mchose_headset(items, group, session.notifications)],
     ),
     Adapter(
         "razer",
@@ -275,12 +278,15 @@ class PollSession:
         self.mchose_last = {}
         self.zowie_count = 0
         self.headset_groups = {}
+        self.notifications = None
 
     def clear(self):
         with self.lock:
             self.zowie_states.clear()
             self.mchose_last.clear()
             self.headset_groups.clear()
+            if self.notifications:
+                self.notifications.sync({})
 
     def retry_headsets(self, keys):
         """Retry cached V9 endpoints only, without enumeration or other devices.
@@ -309,7 +315,7 @@ class PollSession:
             # Zowie never borrows a generic percentage or another LED policy.
             if (
                 adapter
-                and adapter.name not in ("zowie", "logitech", "mchose-headset")
+                and adapter.name not in ("zowie", "zowie-ew", "logitech", "mchose-headset")
                 and all(r.stale or not r.available for r in rows)
             ):
                 sample = standard_status(items)
@@ -337,7 +343,7 @@ class PollSession:
             ]
         now = time.time()
         for row in rows:
-            row.checked_at = now
+            row.checked_at = row.checked_at or now
             row.receiver_key = device_key(group) if row.receiver else ""
             row.interfaces = row.interfaces or [ds.interface_info(d) for d in items]
         return rows
@@ -347,6 +353,8 @@ class PollSession:
             groups = physical_groups(interfaces)
             self.headset_groups = {group: items for group, items in groups
                                    if mchose_headset_proto.matches(items)}
+            if self.notifications:
+                self.notifications.sync(self.headset_groups)
             active = {group for group, _ in groups}
             for cache in (self.zowie_states, self.mchose_last):
                 for group in set(cache) - active:
@@ -368,7 +376,7 @@ class PollSession:
             return sorted(
                 rows,
                 key=lambda r: (
-                    {"zowie": 0, "edifier": 1, "razer": 2}.get(r.protocol, 3),
+                    {"zowie": 0, "zowie-ew": 0, "edifier": 1, "razer": 2}.get(r.protocol, 3),
                     r.name,
                     r.key,
                 ),

@@ -41,21 +41,33 @@ def parse_reply(packet):
     return Status(level, True, state == 3, state == 4)
 
 
-def read_status(interfaces):
+def battery_endpoint(interfaces):
     items = [d for d in interfaces if (d.vid, d.pid) == (VID, PID)]
     candidates = [d for d in items if d.usage_page == USAGE_PAGE and d.usage == 1
                   and d.input_len == REPORT_LENGTH and d.output_len == REPORT_LENGTH]
     if len(physical_groups(items)) != 1 or len(candidates) != 1:
         raise hw.HidError("需要唯一的 V9 Turbo+ FF90 / 64 字节接口")
-    with serialized(items), hw.HidDevice(candidates[0].path, write=True) as dev:
-        # The device's output value/button caps are empty despite a declared
-        # 64-byte Output report. Its Input caps identify report 55 explicitly.
-        report_ids = {cap.ReportID for cap in dev.value_caps(hw.HidP_Input)
-                      + dev.button_caps(hw.HidP_Input)}
-        if REPORT_ID not in report_ids:
-            raise hw.HidError("V9 Turbo+ 接口未声明输入报告 55")
+    return candidates[0]
+
+
+def check_report_id(dev):
+    report_ids = {cap.ReportID for cap in dev.value_caps(hw.HidP_Input)
+                  + dev.button_caps(hw.HidP_Input)}
+    if REPORT_ID not in report_ids:
+        raise hw.HidError("V9 Turbo+ 接口未声明输入报告 55")
+
+
+def read_status(interfaces):
+    endpoint = battery_endpoint(interfaces)
+    with serialized([endpoint]), hw.HidDevice(endpoint.path, write=True) as dev:
+        check_report_id(dev)
         dev.drain()
-        dev.write_output(BATTERY_QUERY, use_hidd=False, timeout_ms=800)
+        error = None
+        try:
+            dev.write_output(BATTERY_QUERY, use_hidd=False, timeout_ms=2000)
+        except hw.HidError as exc:
+            # A failed OUT transfer does not stop the independent IN endpoint.
+            error = exc
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:
             remaining = max(1, min(100, int((deadline - time.monotonic()) * 1000)))
@@ -67,4 +79,6 @@ def read_status(interfaces):
             except hw.HidError:
                 # Other notifications can share report 55; wait for battery.
                 continue
-    raise hw.HidError("V9 Turbo+ 未返回有效电量；耳机可能休眠或未连接")
+        if error is not None:
+            raise error
+    raise hw.HidError("V9 Turbo+ 未返回有效电量报文")

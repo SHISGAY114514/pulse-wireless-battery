@@ -241,7 +241,7 @@ class ResidentTray(native.TrayApp):
                     | (4 if self.icons_added else 0) | (8 if self.dashboard.busy else 0)
                     | (16 if any(r.kind=="headset" and r.present and not r.stale and r.level is not None
                                  for r in self.dashboard.rows) else 0)
-                    | (64 if any(r.protocol=="zowie" and r.voltage is not None for r in self.dashboard.rows) else 0)
+                    | (64 if any(r.protocol in ("zowie", "zowie-ew") and r.voltage is not None for r in self.dashboard.rows) else 0)
                     | (128 if any(r.protocol=="razer" and r.level is not None for r in self.dashboard.rows) else 0)
                     | (256 if self.device_notification else 0)
                     | (32 if self.dashboard.auto else 0)
@@ -323,13 +323,20 @@ def run(background=False):
                 tc.post_to_tray(tc.MSG_SHOW)
             return
         from modern_ui import build_ui
+        from device_discovery import default_session
+        from headset_notifications import HeadsetNotifications
         root = build_ui(start_hidden=background)
+        subscriptions = HeadsetNotifications()
+        subscriptions.set_enabled(root.dashboard.auto)
+        default_session.notifications = root.dashboard.notifications = subscriptions
         tray = ResidentTray(root.dashboard)
         root.dashboard.tray = tray
         try:
             tray.start()
             root.mainloop()
         finally:
+            subscriptions.set_enabled(False)
+            default_session.notifications = None
             tray.shutdown()
     finally:
         K.CloseHandle(mutex)

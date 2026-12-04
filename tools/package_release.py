@@ -17,6 +17,7 @@ def main():
     for name in (
         "ARCHITECTURE.md",
         "UI_DESIGN.md",
+        "DEVICE_ARTWORK.md",
         "THIRD_PARTY_LICENSES.txt",
         "VALIDATION.md",
         "DEVICE_SUPPORT.md",

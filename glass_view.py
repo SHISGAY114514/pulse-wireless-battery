@@ -26,6 +26,21 @@ RED = '#B64758'
 BAND_COLORS = {'高档': GREEN, '中档': AMBER, '低档': RED}
 
 
+def device_art_variant(row):
+    """Use the receiver's resolved model profile, never its shared PID or label.
+
+    ZOWIE DW receivers do not report a reliable paired model. ``row.model`` is
+    supplied by the existing per-receiver profile selection in the polling
+    engine. The white Glossy edition keeps its generic art until it has its own
+    asset, rather than being presented as this black EC2-DW.
+    """
+    if row.kind == 'mouse' and row.protocol == 'zowie-ew' and row.model == 'U2-EW':
+        return 'zowie-u2-ew'
+    if row.kind == 'mouse' and row.protocol == 'zowie' and row.model == 'EC2-DW':
+        return 'zowie-ec2-dw'
+    return None
+
+
 def mix(a, b, amount):
     amount = max(0, min(1, amount))
     return '#' + ''.join(f'{round(int(a[i:i+2],16)*(1-amount)+int(b[i:i+2],16)*amount):02x}' for i in (1,3,5))
@@ -353,9 +368,9 @@ class GlassView:
         self.draw()
         self._enter_page()
 
-    def device_art(self,x,y,kind,accent=CYAN,scale=1):
+    def device_art(self,x,y,kind,accent=CYAN,scale=1,*,variant=None):
         size=round(184*scale)
-        self._image(self.renderer.device(kind,size=size,accent=accent),x-size/2,y-size/2)
+        self._image(self.renderer.device(kind,size=size,accent=accent,variant=variant),x-size/2,y-size/2)
 
     def draw_card(self,x,y,w,h,row,index):
         c=self.c
@@ -373,7 +388,8 @@ class GlassView:
         self.text(x+21,y+49,label,10,MUTED)
         self.text(x+w-21,y+49,'2.4G' if row.receiver else 'USB' if 'USB' in row.connection else row.connection,9,MUTED,anchor='ne',family='Consolas')
         art_size=min(w-52,330,max(150,h-260))
-        self.device_art(x+w/2,y+80+(h-270)/2,row.kind,accent,scale=art_size/184)
+        self.device_art(x+w/2,y+80+(h-270)/2,row.kind,accent,scale=art_size/184,
+                        variant=device_art_variant(row))
         number=row.display_band or (str(row.level) if row.level is not None else f'{row.voltage:.2f}' if row.voltage is not None else '—')
         ny=y+h-189
         number_size=42 if row.display_band else 58

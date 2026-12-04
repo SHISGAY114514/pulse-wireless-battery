@@ -8,12 +8,14 @@ copy an image before modifying it.
 
 from collections import OrderedDict
 import math
+from pathlib import Path
 
 from PIL import Image, ImageColor, ImageDraw, ImageFilter
 
 
 _LANCZOS = Image.Resampling.LANCZOS
 _SUPERSAMPLE = 4
+_DEVICE_ASSETS = {"zowie-ec2-dw": "zowie-ec2-dw.png", "zowie-u2-ew": "zowie-u2-ew.png"}
 
 
 def _dimensions(width, height=None):
@@ -66,12 +68,16 @@ def _curve(start, segments, scale=1.0, steps=24):
 class GlassRenderer:
     """Create RGB backgrounds and RGBA panels/art with bounded LRU caches."""
 
-    def __init__(self):
+    def __init__(self, *, device_asset_dir=None):
         self._background_size = None
         self._background_image = None
         self._panel_source = None
         self._panels = OrderedDict()
         self._devices = OrderedDict()
+        self._device_sources = OrderedDict()
+        self._missing_device_sources = set()
+        self._device_asset_dir = (Path(device_asset_dir) if device_asset_dir is not None
+                                  else Path(__file__).resolve().parent / "assets" / "devices")
         self._shapes = OrderedDict()
         self._icons = OrderedDict()
 
@@ -326,10 +332,46 @@ class GlassRenderer:
         result.alpha_composite(edge.resize((w, h), _LANCZOS))
         return _remember(self._panels, key, result, 72, 64 * 1024 * 1024)
 
-    def device(self, kind, size=180, accent="#168C80"):
-        """Return a silver peripheral illustration on a transparent square."""
+    def _device_source(self, variant):
+        """Load only bundled, explicitly supported product artwork, once per UI."""
+        source = _cached(self._device_sources, variant)
+        if source is not None or variant in self._missing_device_sources:
+            return source
+        try:
+            with Image.open(self._device_asset_dir / _DEVICE_ASSETS[variant]) as image:
+                # Bound decoded source memory as well as the final-size cache.
+                if image.width * image.height > 4096 * 4096:
+                    raise ValueError("Device artwork exceeds the source pixel budget")
+                source = image.convert("RGBA")
+        except (OSError, ValueError, Image.DecompressionBombError):
+            self._missing_device_sources.add(variant)
+            return None
+        return _remember(self._device_sources, variant, source, 4, 64 * 1024 * 1024)
+
+    def device(self, kind, size=180, accent="#168C80", *, variant=None):
+        """Return transparent product art, falling back to the silver illustration.
+
+        Product images keep their real proportions and finish. Resize premultiplied
+        alpha with LANCZOS so translucent contours do not acquire a dark fringe.
+        The caller must resolve a supported model; generic kinds never infer one.
+        """
         size, _ = _dimensions(size)
         kind = str(kind).lower()
+        variant = variant if kind == "mouse" and variant in _DEVICE_ASSETS else None
+        if variant is not None:
+            source = self._device_source(variant)
+            if source is not None:
+                key = (variant, size)
+                cached = _cached(self._devices, key)
+                if cached is not None:
+                    return cached
+                ratio = size / max(source.size)
+                fitted_size = tuple(max(1, round(side * ratio)) for side in source.size)
+                fitted = source.convert("RGBa").resize(fitted_size, _LANCZOS).convert("RGBA")
+                result = Image.new("RGBA", (size, size))
+                result.alpha_composite(fitted, ((size - fitted.width) // 2,
+                                                (size - fitted.height) // 2))
+                return _remember(self._devices, key, result, 32, 16 * 1024 * 1024)
         try:
             color = ImageColor.getrgb(accent)[:3]
         except (ValueError, TypeError):

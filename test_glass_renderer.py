@@ -1,7 +1,10 @@
 """Pixel-quality and bounded-cache checks; no Tk window or hardware needed."""
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from glass_renderer import GlassRenderer
 
@@ -91,6 +94,90 @@ class GlassRendererTests(unittest.TestCase):
             self.renderer.icon("refresh", size=256, color=(value, 80, 120))
         icon_bytes = sum(im.width * im.height * 4 for im in self.renderer._icons.values())
         self.assertLessEqual(icon_bytes, 2 * 1024 * 1024)
+
+    @staticmethod
+    def product_fixture(directory):
+        # Color under transparent pixels must not bleed into downsampled edges.
+        image = Image.new("RGBA", (240, 360), (255, 0, 255, 0))
+        ImageDraw.Draw(image).ellipse((12, 12, 228, 348), fill=(32, 140, 128, 255))
+        image.save(Path(directory) / "zowie-ec2-dw.png")
+
+    def test_product_art_keeps_aspect_ratio_and_clean_translucent_edges(self):
+        with TemporaryDirectory() as directory:
+            self.product_fixture(directory)
+            renderer = GlassRenderer(device_asset_dir=directory)
+            image = renderer.device("mouse", size=120, variant="zowie-ec2-dw")
+            self.assertEqual(image.size, (120, 120))
+            self.assert_antialiased_alpha(image)
+            self.assertEqual(image.getpixel((0, 0))[3], 0)
+            self.assertEqual(image.getpixel((60, 60)), (32, 140, 128, 255))
+            left, top, right, bottom = image.getbbox()
+            self.assertGreater(left, 19)
+            self.assertLess(right, 101)
+            self.assertGreater(bottom - top, right - left)
+            edges = [pixel for _, pixel in image.getcolors(image.width * image.height)
+                     if 64 <= pixel[3] <= 240]
+            self.assertTrue(edges)
+            for pixel in edges:
+                for actual, expected in zip(pixel[:3], (32, 140, 128)):
+                    # Allow 8-bit rounding/ringing, but no magenta/black halo.
+                    self.assertLessEqual(abs(actual - expected), 8)
+
+    def test_bundled_ec2_dw_asset_is_high_resolution_transparent_and_used(self):
+        product = self.renderer.device("mouse", size=184, variant="zowie-ec2-dw")
+        self.assertIn("zowie-ec2-dw", self.renderer._device_sources,
+                      "The shipped product image must load rather than silently falling back")
+        source = self.renderer._device_sources["zowie-ec2-dw"]
+        self.assertGreaterEqual(min(source.size), 1024)
+        self.assert_antialiased_alpha(source)
+        self.assert_antialiased_alpha(product)
+        for x, y in ((0, 0), (source.width - 1, 0), (0, source.height - 1),
+                     (source.width - 1, source.height - 1)):
+            self.assertEqual(source.getpixel((x, y))[3], 0)
+        generic = self.renderer.device("mouse", size=184)
+        self.assertNotEqual(product.tobytes(), generic.tobytes())
+
+    def test_product_source_loads_once_and_art_cache_has_entry_and_byte_bounds(self):
+        with TemporaryDirectory() as directory:
+            self.product_fixture(directory)
+            renderer = GlassRenderer(device_asset_dir=directory)
+            with patch("glass_renderer.Image.open", wraps=Image.open) as opened:
+                first = renderer.device("mouse", size=120, variant="zowie-ec2-dw")
+                # Status colors must not recolor a real product's material/branding.
+                self.assertIs(first, renderer.device("mouse", size=120, accent="red",
+                                                     variant="zowie-ec2-dw"))
+                for size in range(80, 120):
+                    renderer.device("mouse", size=size, variant="zowie-ec2-dw")
+                self.assertLessEqual(len(renderer._devices), 32)
+                for size in range(700, 710):
+                    renderer.device("mouse", size=size, variant="zowie-ec2-dw")
+                opened.assert_called_once()
+            self.assertLessEqual(sum(im.width * im.height * 4 for im in renderer._devices.values()),
+                                 16 * 1024 * 1024)
+            self.assertLessEqual(sum(im.width * im.height * 4 for im in renderer._device_sources.values()),
+                                 64 * 1024 * 1024)
+
+    def test_missing_or_corrupt_product_asset_falls_back_without_repeated_io(self):
+        with TemporaryDirectory() as directory:
+            for corrupt in (False, True):
+                with self.subTest(corrupt=corrupt):
+                    if corrupt:
+                        (Path(directory) / "zowie-ec2-dw.png").write_bytes(b"not a PNG")
+                    renderer = GlassRenderer(device_asset_dir=directory)
+                    generic = renderer.device("mouse", size=120)
+                    with patch("glass_renderer.Image.open", wraps=Image.open) as opened:
+                        for _ in range(2):
+                            actual = renderer.device("mouse", size=120, variant="zowie-ec2-dw")
+                            self.assertIs(actual, generic)
+                        opened.assert_called_once()
+
+    def test_product_variant_does_not_override_other_device_kinds_or_unknown_variants(self):
+        with patch("glass_renderer.Image.open", side_effect=AssertionError("unexpected asset read")):
+            mouse = self.renderer.device("mouse", size=120)
+            self.assertIs(mouse, self.renderer.device("mouse", size=120, variant="ec2"))
+            self.assertIs(mouse, self.renderer.device("mouse", size=120, variant="../../image"))
+            headset = self.renderer.device("headset", size=120)
+            self.assertIs(headset, self.renderer.device("headset", size=120, variant="zowie-ec2-dw"))
 
 
 if __name__ == "__main__":

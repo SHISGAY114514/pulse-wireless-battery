@@ -26,6 +26,7 @@ class Dashboard(GlassView):
         self.cfg=tc.load_config()
         self.rows=service.initial_readings()
         self.messages=queue.Queue()
+        self.notifications=None
         self.page="devices"
         self.busy=False
         self.auto=self.cfg["auto_refresh"]
@@ -114,6 +115,8 @@ class Dashboard(GlassView):
 
     def toggle_auto(self):
         self.auto=not self.auto
+        if self.notifications:
+            self.notifications.set_enabled(self.auto)
         self.cfg["auto_refresh"]=self.auto
         tc.save_config(self.cfg)
         self.schedule()
@@ -132,6 +135,8 @@ class Dashboard(GlassView):
     def reload_config(self):
         self.cfg=tc.load_config()
         self.auto=self.cfg["auto_refresh"]
+        if self.notifications:
+            self.notifications.set_enabled(self.auto)
         self.schedule()
         self.draw()
         self.refresh()
@@ -200,6 +205,7 @@ class Dashboard(GlassView):
                             self.cfg['zowie_model'] if len(zowie_rows)==1 else 'auto') for r in zowie_rows):
                         self.refresh()
                         continue
+                    self.merge_headset_reports(payload)
                     self.rows=payload
                     now=time.monotonic()
                     self.next_refresh=now+self.cfg["interval"]
@@ -211,6 +217,7 @@ class Dashboard(GlassView):
                 elif kind=="headset_readings":
                     self.busy=False
                     retry_keys,payload=payload
+                    self.merge_headset_reports(payload)
                     self.recovery.record(payload,time.monotonic(),requested=retry_keys)
                     updates={r.key:r for r in payload}
                     changed=False
@@ -247,7 +254,17 @@ class Dashboard(GlassView):
                 self.draw()
         except queue.Empty:
             pass
+        changed=self.merge_headset_reports(self.rows)
+        if changed:
+            self.recovery.record(changed,time.monotonic())
+            if self.tray:self.tray.update_readings(self.rows)
+            self.schedule()
+            if self.visible:self.draw()
         self.root.after(200,self.pump)
+
+    def merge_headset_reports(self, rows):
+        notifications=getattr(self, "notifications", None)
+        return notifications.merge(rows) if notifications and self.auto else []
 
     def details(self,row):
         if self.details_window and self.details_window.winfo_exists():
@@ -281,7 +298,9 @@ class Dashboard(GlassView):
             lines.append("固件："+row.firmware)
         if row.verification:
             lines.append("验证范围："+row.verification)
-        if row.voltage is not None:
+        if row.protocol == 'zowie-ew' and row.voltage is not None:
+            lines.append(f"设备回报电压：{row.voltage:.2f} V")
+        elif row.voltage is not None:
             lines += [f"最近接收电压：{row.voltage:.2f} V", "采样时间未知；不能直接换算为精确电量百分比。"]
         if row.level is not None:
             lines.append(f"{'上次电量（非当前值）' if row.stale else '设备电量'}：{row.level}%")
