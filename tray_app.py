@@ -4,7 +4,7 @@
 界面约定
 --------
 * 本文件提供原生窗口、托盘结构及兼容入口；新版行为由 resident_app.py 管理。
-* 通知区域两个图标：卓威无线鼠标（H/M/L）、漫步者 G5 MAX（数字带深色底板）。
+* 兼容入口显示卓威无线鼠标的独立读数和漫步者 G5 MAX 的胶囊数字。
   图标颜色随电量变化：绿 ≥60 / 黄 30-59 / 红 <30。
 * 右键图标显示打开面板、刷新、自启动和退出菜单。
 * 左键图标恢复已有面板。
@@ -15,7 +15,7 @@
 * 开机自启用「启动」文件夹里的快捷方式；打包版指向 PULSE.exe --background。
 * 低 CPU：SetTimer 驱动，空闲不轮询；读取在后台线程；默认 60 秒一轮。
 * **不写日志文件**：只有 `--debug` 时才往控制台打印。
-* 全 ctypes 调 shell32/user32，不依赖 pystray / Pillow。
+* ctypes 管理通知区域，Pillow 可用于抗锯齿数字，独立入口也支持点阵字形。
 
 启动：
     pythonw tray_app.py        # 静默驻留（开机自启用的就是这个）
@@ -154,9 +154,9 @@ KERNEL32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL,
                                   wintypes.LPCWSTR]
 
 TRAY_ICONS = [
-    # (uID, key, 提示名, 是否带底板)
-    (1, "mouse", "卓威无线鼠标", False),
-    (2, "headset", "漫步者 G5 MAX", True),
+    # (uID, key, 提示名, 图标形式)
+    (1, "mouse", "卓威无线鼠标", win_icon.STYLE_NUMBER),
+    (2, "headset", "漫步者 G5 MAX", win_icon.STYLE_HEADSET),
 ]
 
 
@@ -229,18 +229,18 @@ class TrayApp:
         return nid
 
     def _apply_icon(self, action: int, uID: int, key: str, title: str,
-                    plate: bool) -> bool:
+                    style: str) -> bool:
         level, err = self.levels[key]
         text = str(level) if level is not None else "--"
         nid = self._nid(uID)
-        nid.hIcon = win_icon.make_hicon(text, self._color(level), plate)
+        nid.hIcon = win_icon.make_hicon(text, self._color(level), style)
         nid.szTip = (f"{title}：{level}%（{time.strftime('%H:%M:%S')} 更新）"
                      if level is not None else f"{title}：{err or '未知'}")
         return bool(SHELL32.Shell_NotifyIconW(action, ctypes.byref(nid)))
 
     def add_icons(self) -> None:
-        for uID, key, title, plate in TRAY_ICONS:
-            ok = self._apply_icon(NIM_ADD, uID, key, title, plate)
+        for uID, key, title, style in TRAY_ICONS:
+            ok = self._apply_icon(NIM_ADD, uID, key, title, style)
             self.log(f"NIM_ADD {title} -> {'ok' if ok else '失败'}")
         self.icons_added = True
 
@@ -248,8 +248,8 @@ class TrayApp:
         if not self.icons_added:
             self.add_icons()
             return
-        for uID, key, title, plate in TRAY_ICONS:
-            self._apply_icon(NIM_MODIFY, uID, key, title, plate)
+        for uID, key, title, style in TRAY_ICONS:
+            self._apply_icon(NIM_MODIFY, uID, key, title, style)
 
     def remove_icons(self) -> None:
         for uID, _, _, _ in TRAY_ICONS:

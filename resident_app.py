@@ -30,6 +30,18 @@ U.SendMessageTimeoutW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_size_
 OPEN, REFRESH, AUTOSTART, EXIT = 1101, 1102, 1103, 1104
 UPDATE_ICONS, STOP_NATIVE = native.WM_APP + 20, native.WM_APP + 21
 
+
+def _icon_style(kind: str) -> str:
+    """鼠标显示独立数字，耳机显示实心胶囊，键盘保留专属徽章。"""
+    if kind == 'headset':
+        return win_icon.STYLE_HEADSET
+    if kind == 'keyboard':
+        return win_icon.STYLE_KEYBOARD
+    if kind == 'mouse':
+        return win_icon.STYLE_NUMBER
+    return win_icon.STYLE_BADGE
+
+
 class DeviceNotificationFilter(ctypes.Structure):
     _fields_=[('size',wintypes.DWORD),('kind',wintypes.DWORD),('reserved',wintypes.DWORD),
               ('class_guid',hw.GUID),('name',ctypes.c_wchar*1)]
@@ -65,7 +77,7 @@ class ResidentTray(native.TrayApp):
         self.root = dashboard.root
         self.stopping = False
         self.icon_ids = set()
-        self.icon_entries = [(1, "app", "PULSE", False)]
+        self.icon_entries = [(1, "app", "PULSE", win_icon.STYLE_NUMBER)]
         self.device_uids = {}
         self.next_uid = 2
         self.pending_rows = ()
@@ -125,10 +137,10 @@ class ResidentTray(native.TrayApp):
 
     def add_icons(self):
         self.icon_ids.clear()
-        for uid,key,title,plate in self.icon_entries:
+        for uid,key,title,style in self.icon_entries:
             if key == 'app':
                 self.levels[key] = (None, '尚未发现电量设备；点击打开面板')
-            if self._apply_icon(native.NIM_ADD,uid,key,title,plate):
+            if self._apply_icon(native.NIM_ADD,uid,key,title,style):
                 self.icon_ids.add(uid)
         self.icons_added = bool(self.icon_ids)
 
@@ -153,13 +165,13 @@ class ResidentTray(native.TrayApp):
                 self.device_uids[row.key]=self.next_uid
                 self.next_uid+=1
             uid=self.device_uids[row.key]
-            entries.append((uid,row.key,row.name,row.kind!='mouse' or row.protocol!='zowie'))
+            entries.append((uid,row.key,row.name,_icon_style(row.kind)))
             levels[row.key]=(row.level,row.message)
             voltages[row.key]=row.voltage
             bands[row.key]=row.display_band
             stales[row.key]=row.stale
         if not entries:
-            entries=[(1,'app','PULSE',False)]
+            entries=[(1,'app','PULSE',win_icon.STYLE_NUMBER)]
             levels['app']=(None,'尚未发现电量设备；点击打开面板')
         desired={e[0] for e in entries}
         for uid in self.icon_ids-desired:
@@ -169,9 +181,9 @@ class ResidentTray(native.TrayApp):
         self.icon_entries=entries
         self.levels,self.voltages,self.bands=levels,voltages,bands
         self.stales=stales
-        for uid,key,title,plate in entries:
+        for uid,key,title,style in entries:
             action=native.NIM_MODIFY if uid in self.icon_ids else native.NIM_ADD
-            if self._apply_icon(action,uid,key,title,plate):self.icon_ids.add(uid)
+            if self._apply_icon(action,uid,key,title,style):self.icon_ids.add(uid)
             else:self.icon_ids.discard(uid)
         self.icons_added=bool(self.icon_ids)
 
@@ -181,21 +193,21 @@ class ResidentTray(native.TrayApp):
         self.pending_rows=tuple(rows)
         if self.hwnd:U.PostMessageW(self.hwnd,UPDATE_ICONS,0,0)
 
-    def _apply_icon(self, action, uID, key, title, plate):
+    def _apply_icon(self, action, uID, key, title, style):
         voltage=getattr(self,"voltages",{}).get(key)
         band=getattr(self,"bands",{}).get(key,"")
         if getattr(self,'stales',{}).get(key):
             nid=self._nid(uID)
             level,message=self.levels.get(key,(None,''))
-            nid.hIcon=win_icon.make_hicon(str(level) if level is not None else '—',(140,145,150),plate)
+            nid.hIcon=win_icon.make_hicon(str(level) if level is not None else '—',(140,145,150),style)
             nid.szTip=f'{title}：{message}；上次缓存，非当前电量'
             return bool(native.SHELL32.Shell_NotifyIconW(action,ctypes.byref(nid)))
         if (voltage is None and not band) or self.levels.get(key,(None,''))[0] is not None:
-            return super()._apply_icon(action,uID,key,title,plate)
+            return super()._apply_icon(action,uID,key,title,style)
         nid=self._nid(uID)
         glyph,color={"高档":("H",(93,220,138)),"中档":("M",(245,196,81)),
                      "低档":("L",(255,107,107))}.get(band,("V",(150,155,160)))
-        nid.hIcon=win_icon.make_hicon(glyph,color,plate)
+        nid.hIcon=win_icon.make_hicon(glyph,color,style)
         nid.szTip=(f"{title}：{band or '档位未知'} · {voltage:.2f} V；电压估算；缓存采样时间未知" if voltage is not None
                    else f'{title}：{band}；设备原生粗略档位')
         return bool(native.SHELL32.Shell_NotifyIconW(action,ctypes.byref(nid)))
