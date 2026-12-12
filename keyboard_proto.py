@@ -71,11 +71,11 @@ def output_query(iface,packet,parse,timeout=.6):
     with hw.HidDevice(iface.path,write=True) as dev:
         # Create the dedicated reader before sending to avoid dropping a quick reply.
         dev.drain()
-        dev.write_output(packet)
+        dev.write_output(packet, use_hidd=False)
         deadline=time.monotonic()+timeout
         while time.monotonic()<deadline:
             raw=dev.read_input(timeout_ms=max(1,min(100,int((deadline-time.monotonic())*1000))))
-            if not raw:continue
+            if not raw or raw == packet:continue
             try:return parse(raw)
             except hw.HidError:continue
     raise hw.HidError('键盘未返回匹配的电量回复，可能休眠或协议版本不同')
@@ -147,7 +147,7 @@ def read_status(items,profile):
                     packet=bytes([rid,0x12,1])+bytes(62)
                     # Omni's keyboard model is ambiguous: require primary and
                     # duplicate percentage to agree before using the shared rule.
-                    def parse(raw):
+                    def parse(raw, omni=omni, rid=rid):
                         if omni and (len(raw)<12 or raw[6]!=raw[11]):
                             raise hw.HidError('Omni 键盘电量字段不一致，需确认型号')
                         return parse_rog(raw,rid,profile.percent_offset)

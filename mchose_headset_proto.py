@@ -70,10 +70,10 @@ def read_status(interfaces):
             error = exc
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:
-            remaining = max(1, min(100, int((deadline - time.monotonic()) * 1000)))
+            remaining = max(1, round((deadline - time.monotonic()) * 1000))
             packet = dev.read_input(timeout_ms=remaining)
             if not packet:
-                continue
+                break
             try:
                 return parse_reply(packet)
             except hw.HidError:

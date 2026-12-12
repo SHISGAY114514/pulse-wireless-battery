@@ -62,7 +62,7 @@ USER32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
 # --------------------------------------------------------------------------
 # 配置
 # --------------------------------------------------------------------------
-def load_config() -> dict:
+def load_config(*, strict=False) -> dict:
     cfg = dict(DEFAULT_CONFIG)
     try:
         path = CONFIG_PATH if os.path.isfile(CONFIG_PATH) else os.path.join(BASE_DIR, "tray_config.json")
@@ -72,8 +72,13 @@ def load_config() -> dict:
             for k in DEFAULT_CONFIG:
                 if k in data:
                     cfg[k] = data[k]
-    except Exception:
+        elif strict:
+            raise ValueError("配置文件格式无效")
+    except FileNotFoundError:
         pass
+    except (ValueError, OSError):
+        if strict:
+            raise
     if type(cfg["interval"]) is not int or cfg["interval"] not in dict(INTERVAL_CHOICES):
         cfg["interval"] = 60
     for key in ("autostart", "auto_refresh"):
@@ -89,16 +94,48 @@ def load_config() -> dict:
     return cfg
 
 
-def save_config(cfg: dict) -> None:
-    clean = {k: cfg.get(k, DEFAULT_CONFIG[k]) for k in DEFAULT_CONFIG}
+KERNEL32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+KERNEL32.CreateMutexW.restype = wintypes.HANDLE
+KERNEL32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+KERNEL32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+KERNEL32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+
+def save_config(cfg: dict, *, fields=None) -> dict | None:
+    """Merge only edited settings under the same lock for CLI and resident."""
+    lock = KERNEL32.CreateMutexW(None, False, MUTEX_NAME + ".settings")
+    if not lock:
+        return None
+    owned = False
+    temp = None
     try:
+        owned = KERNEL32.WaitForSingleObject(lock, 400) in (0, 0x80)
+        if not owned:
+            return None
         os.makedirs(DATA_DIR, exist_ok=True)
+        clean = load_config(strict=True)
+        for key in fields if fields is not None else DEFAULT_CONFIG:
+            if key == "zowie_models" and fields is not None:
+                clean[key].update(cfg[key])
+            else:
+                clean[key] = cfg.get(key, DEFAULT_CONFIG[key])
         temp = CONFIG_PATH + f".{os.getpid()}.tmp"
         with open(temp, "w", encoding="utf-8") as f:
             json.dump(clean, f, ensure_ascii=False, indent=2)
         os.replace(temp, CONFIG_PATH)
-    except OSError:
-        pass
+        temp = None
+        return clean
+    except (OSError, ValueError):
+        return None
+    finally:
+        if temp:
+            try:
+                os.remove(temp)
+            except OSError:
+                pass
+        if owned:
+            KERNEL32.ReleaseMutex(lock)
+        KERNEL32.CloseHandle(lock)
 
 
 # --------------------------------------------------------------------------
@@ -223,46 +260,61 @@ def _clear_startup_approved() -> None:
         pass
 
 
+def _startup_info():
+    link = startup_lnk()
+    if not win_shell.shortcut_exists(link):
+        return legacy_autostart_enabled(), {}
+    info = win_shell.read_shortcut(link)
+    target = info.get("target", "")
+    args = info.get("arguments", "")
+    valid = os.path.isfile(target) and "--background" in args.split()
+    if os.path.basename(target).lower() in ("pythonw.exe", "python.exe"):
+        script = args.rsplit("--background", 1)[0].strip().strip('"')
+        valid = valid and os.path.isfile(script)
+    return valid and _startup_approved() is not False, info
+
+
 def is_autostart_enabled() -> bool:
-    """开机自启是否生效：快捷方式在、且没被任务管理器禁用。"""
-    if win_shell.shortcut_exists(startup_lnk()):
-        return _startup_approved() is not False
-    return legacy_autostart_enabled()       # 兼容旧版注册表项
+    return _startup_info()[0]
 
 
 def set_autostart(enabled: bool) -> bool:
-    """开关开机自启。
-
-    实现 = 「启动」文件夹里的快捷方式，这样任务管理器「启动」标签里
-    能直接看到它（名字就是 电量托盘），并且可以在那里直接启用/禁用。
-    """
-    if enabled:
-        ok = win_shell.create_shortcut(
-            startup_lnk(), tray_command()[0],
-            arguments="--background" if FROZEN else f'"{os.path.join(BASE_DIR, "pulse_app.py")}" --background',
-            workdir=BASE_DIR,
-            description="PULSE 设备电量：卓威无线鼠标 / 漫步者 G5 MAX")
-        _set_startup_approved(True)
-    else:
-        _clear_startup_approved()
-        ok = win_shell.remove_shortcut(startup_lnk()) or \
-            not win_shell.shortcut_exists(startup_lnk())
-    _clear_legacy_autostart()               # 迁移：清掉旧的注册表项
-    return ok
+    """Commit a new validated shortcut before migrating a legacy entry."""
+    link = startup_lnk()
+    temp = link + f".{os.getpid()}.tmp.lnk"
+    try:
+        if enabled:
+            args = "--background" if FROZEN else f'"{os.path.join(BASE_DIR, "pulse_app.py")}" --background'
+            if not win_shell.create_shortcut(temp, tray_command()[0], arguments=args,
+                                             workdir=BASE_DIR, description="PULSE 无线设备电量"):
+                return False
+            os.replace(temp, link)
+            _set_startup_approved(True)
+            if not is_autostart_enabled():
+                return False
+        else:
+            if win_shell.shortcut_exists(link) and not win_shell.remove_shortcut(link):
+                return False
+            _clear_startup_approved()
+        _clear_legacy_autostart()
+        return is_autostart_enabled() == enabled
+    except OSError:
+        return False
+    finally:
+        if enabled and os.path.isfile(temp):
+            win_shell.remove_shortcut(temp)
 
 
 def autostart_status() -> dict:
-    """给界面/命令行看的自启状态摘要。"""
-    lnk = startup_lnk()
+    enabled, info = _startup_info()
     approved = _startup_approved()
+    actual = (info.get("target", "") + " " + info.get("arguments", "")).strip()
     return {
-        "enabled": is_autostart_enabled(),
-        "method": "启动文件夹快捷方式（任务管理器可见）",
-        "shortcut": lnk,
-        "shortcut_exists": win_shell.shortcut_exists(lnk),
+        "enabled": enabled, "method": "启动文件夹快捷方式（任务管理器可见）",
+        "shortcut": startup_lnk(), "shortcut_exists": win_shell.shortcut_exists(startup_lnk()),
         "taskmanager_state": ("已启用" if approved is not False else "已被任务管理器禁用")
-                              if approved is not None else "未记录（默认启用）",
-        "target": autostart_command(),
+                            if approved is not None else "未记录（默认启用）",
+        "target": actual, "expected": autostart_command(),
         "legacy_registry": legacy_autostart_enabled(),
     }
 
@@ -271,7 +323,7 @@ def autostart_status() -> dict:
 # 桌面链接（软连接：目录 junction / 文件符号链接）
 # --------------------------------------------------------------------------
 DESKTOP_LINK_NAME = "设备电量查看器"          # 桌面上的项目文件夹链接名
-LAUNCHER_NAMES = ["我的设备电量.bat", "电量托盘.bat"]
+LAUNCHER_NAMES = ["我的设备电量.lnk", "电量托盘.lnk"]
 
 
 def desktop_dir() -> str:
@@ -306,14 +358,18 @@ def install_desktop_links() -> dict:
     except OSError as e:
         out["errors"].append(str(e))
 
-    for name in LAUNCHER_NAMES:
-        src = os.path.join(BASE_DIR, name)
-        if not os.path.isfile(src):
-            out["errors"].append(f"项目里没有 {name}，跳过")
-            continue
+    import subprocess
+    for name, command in zip(LAUNCHER_NAMES, (panel_command(), tray_command()), strict=True):
+        dst = os.path.join(d, name)
         try:
-            out["links"][name] = win_link.create_file_link(
-                src, os.path.join(d, name))
+            if os.path.lexists(dst):
+                out["errors"].append(f"{name} 已存在，保留原文件")
+                continue
+            if win_shell.create_shortcut(dst, command[0], arguments=subprocess.list2cmdline(command[1:]),
+                                         workdir=BASE_DIR, description="PULSE"):
+                out["links"][name] = "shortcut"
+            else:
+                out["errors"].append(f"{name} 创建失败")
         except OSError as e:
             out["errors"].append(str(e))
     return out

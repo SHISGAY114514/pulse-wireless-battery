@@ -56,13 +56,16 @@ def read_status(interfaces):
                 with hw.HidDevice(iface.path) as dev:
                     reports={c.ReportID for c in dev.value_caps(hw.HidP_Feature)}
                     for rid in (0x11,0x12):
-                        if rid not in reports:continue
+                        if rid not in reports or iface.feature_len < len(request(rid)):continue
                         for _ in range(4):
                             try:
                                 query=request(rid)
                                 dev.set_feature_report(query,allow_zero_access=True)
                                 time.sleep(.06)
-                                return parse_reply(dev.get_feature_report(rid,len(query)))
+                                reply = dev.get_feature_report(rid, len(query))
+                                if not reply or reply[0] != rid:
+                                    raise hw.HidError("迈从状态回复报告 ID 不一致")
+                                return parse_reply(reply)
                             except hw.HidError as exc:
                                 errors.append(str(exc))
                                 time.sleep(.06)

@@ -4,6 +4,7 @@ import ctypes
 import os
 import time
 import threading
+from dataclasses import dataclass
 from ctypes import wintypes
 import tray_common as tc
 import tray_app as native
@@ -42,6 +43,71 @@ def _icon_style(kind: str) -> str:
     return win_icon.STYLE_BADGE
 
 
+@dataclass(frozen=True)
+class IconRow:
+    key: str
+    name: str
+    kind: str
+    protocol: str
+    level: int | None
+    voltage: float | None
+    display_band: str
+    charging: bool | None
+    stale: bool
+    message: str
+    sampled_at: float
+    checked_at: float
+    receiver: bool
+    receiver_key: str
+    present: bool = True
+
+    @classmethod
+    def freeze(cls, row):
+        return cls(*(getattr(row, key) for key in cls.__dataclass_fields__))
+
+
+def tooltip(name, info):
+    # Shell reserves one UTF-16 code unit for the NUL terminator.
+    info = info.encode("utf-16-le", "replace")[:204].decode("utf-16-le", "ignore")
+    limit = 252 - len(info.encode("utf-16-le"))
+    name = name.encode("utf-16-le", "replace")
+    prefix = name.decode("utf-16-le") if len(name) <= limit else (
+        name[:limit - 2].decode("utf-16-le", "ignore") + "…")
+    return prefix + "：" + info
+
+
+def icon_data(row):
+    if row is None:
+        return "--", (150,155,160), "尚未发现电量设备，点击打开面板"
+    if row.level is not None:
+        glyph = str(row.level)
+        color = native.TrayApp._color(row.level)
+        info = glyph + "%"
+        if row.stale:
+            color = (140,145,150)
+            info += " · 非当前值"
+        elif row.charging is not None:
+            info += " · " + ("正在充电" if row.charging else
+                             "已充满" if row.message == "已充满" else "未充电")
+    else:
+        glyph, color = {"高档":("H",(93,220,138)), "中档":("M",(245,196,81)),
+                        "低档":("L",(255,107,107))}.get(
+                            row.display_band, ("V" if row.voltage is not None else "--", (150,155,160)))
+        info = row.display_band or ("" if row.voltage is not None else row.message)
+    if row.voltage is not None:
+        info += (" · " if info else "") + f"{row.voltage:.2f} V"
+        if row.protocol == "zowie" and row.display_band:
+            info += " · 按电压推断"
+        if row.protocol == "zowie" and row.name.find("-CW") < 0:
+            info += " · 缓存采样时间未知"
+    elif row.display_band:
+        info += " · 设备原生档位"
+    stamp = row.sampled_at or row.checked_at
+    if stamp:
+        info += (" · 报告 " if row.sampled_at else " · 查询 ") + time.strftime("%H:%M:%S", time.localtime(stamp))
+    return glyph, color, info
+
+
 class DeviceNotificationFilter(ctypes.Structure):
     _fields_=[('size',wintypes.DWORD),('kind',wintypes.DWORD),('reserved',wintypes.DWORD),
               ('class_guid',hw.GUID),('name',ctypes.c_wchar*1)]
@@ -64,6 +130,9 @@ def runtime_status():
             "mouse_voltage_readable": bool(bits.value & 64),
             "razer_readable": bool(bits.value & 128),
             "device_notifications": bool(bits.value & 256),
+            "scan_id": (bits.value >> 40) & 65535,
+            "scan_failed": bool(bits.value & 512),
+            "headset_fresh": bool(bits.value & 1024),
             "device_count": (bits.value >> 16) & 255,
             "receiver_count": (bits.value >> 24) & 255,
             "icon_count": (bits.value >> 32) & 255,
@@ -77,7 +146,9 @@ class ResidentTray(native.TrayApp):
         self.root = dashboard.root
         self.stopping = False
         self.icon_ids = set()
-        self.icon_entries = [(1, "app", "PULSE", win_icon.STYLE_NUMBER)]
+        self.applied = {}
+        self.retry_count = 0
+        self.icon_entries = []
         self.device_uids = {}
         self.next_uid = 2
         self.pending_rows = ()
@@ -125,8 +196,7 @@ class ResidentTray(native.TrayApp):
         if not self.hwnd:
             raise OSError(ctypes.get_last_error(), "无法启动 PULSE 托盘")
         self.add_icons()
-        if not self.icons_added:
-            raise OSError("无法创建完整托盘图标，已停止后台启动")
+        # Explorer may not be ready yet at login. Keep the retry timer alive.
         device_filter=DeviceNotificationFilter()
         device_filter.size=ctypes.sizeof(device_filter)
         device_filter.kind=5  # DBT_DEVTYP_DEVICEINTERFACE
@@ -137,80 +207,85 @@ class ResidentTray(native.TrayApp):
 
     def add_icons(self):
         self.icon_ids.clear()
-        for uid,key,title,style in self.icon_entries:
-            if key == 'app':
-                self.levels[key] = (None, '尚未发现电量设备；点击打开面板')
-            if self._apply_icon(native.NIM_ADD,uid,key,title,style):
-                self.icon_ids.add(uid)
-        self.icons_added = bool(self.icon_ids)
+        self.applied.clear()
+        self.retry_count = 0
+        self.update_icons()
+
+    def _remove(self, uid):
+        nid = self._nid(uid)
+        nid.uFlags = 0
+        native.SHELL32.Shell_NotifyIconW(native.NIM_DELETE, ctypes.byref(nid))
+        self.icon_ids.discard(uid)
+        self.applied.pop(uid, None)
 
     def remove_icons(self):
-        for uid in list(self.icon_ids):
-            nid=self._nid(uid)
-            nid.uFlags=0
-            native.SHELL32.Shell_NotifyIconW(native.NIM_DELETE,ctypes.byref(nid))
-        self.icon_ids.clear()
-        self.icons_added=False
+        for uid in tuple(self.icon_ids):
+            self._remove(uid)
+        self.icons_added = False
 
     def update_icons(self):
-        rows=self.pending_rows
-        entries=[]
-        levels={}
-        voltages={}
-        bands={}
-        stales={}
+        rows = [row for row in self.pending_rows if row.present]
+        entries = []
         for row in rows:
-            if not row.present:continue
             if row.key not in self.device_uids:
-                self.device_uids[row.key]=self.next_uid
-                self.next_uid+=1
-            uid=self.device_uids[row.key]
-            entries.append((uid,row.key,row.name,_icon_style(row.kind)))
-            levels[row.key]=(row.level,row.message)
-            voltages[row.key]=row.voltage
-            bands[row.key]=row.display_band
-            stales[row.key]=row.stale
-        if not entries:
-            entries=[(1,'app','PULSE',win_icon.STYLE_NUMBER)]
-            levels['app']=(None,'尚未发现电量设备；点击打开面板')
-        desired={e[0] for e in entries}
-        for uid in self.icon_ids-desired:
-            nid=self._nid(uid);nid.uFlags=0
-            native.SHELL32.Shell_NotifyIconW(native.NIM_DELETE,ctypes.byref(nid))
-        self.icon_ids.intersection_update(desired)
-        self.icon_entries=entries
-        self.levels,self.voltages,self.bands=levels,voltages,bands
-        self.stales=stales
-        for uid,key,title,style in entries:
-            action=native.NIM_MODIFY if uid in self.icon_ids else native.NIM_ADD
-            if self._apply_icon(action,uid,key,title,style):self.icon_ids.add(uid)
-            else:self.icon_ids.discard(uid)
-        self.icons_added=bool(self.icon_ids)
+                self.device_uids[row.key] = self.next_uid
+                self.next_uid += 1
+            entries.append((self.device_uids[row.key], row.name, _icon_style(row.kind), row))
+        if len(self.device_uids) > max(64, len(rows)):
+            active = {row.key for row in rows}
+            self.device_uids = {k: uid for k, uid in self.device_uids.items() if k in active}
+        desired = {e[0] for e in entries}
+        for uid in self.icon_ids - desired - {1}:
+            self._remove(uid)
+        failed = False
+        for uid, name, style, row in entries:
+            if not self._publish(uid, name, style, row):
+                failed = True
+        if self.icon_ids - {1}:
+            if 1 in self.icon_ids:
+                self._remove(1)
+        elif not self._publish(1, "PULSE", win_icon.STYLE_NUMBER, None):
+            failed = True
+        self.icons_added = bool(self.icon_ids)
+        if not failed:
+            self.retry_count = 0
+        elif self.hwnd and not self.stopping:
+            U.SetTimer(self.hwnd, 41, min(30000, 500 << min(6, self.retry_count)), None)
+            self.retry_count = min(6, self.retry_count + 1)
+
+    def _publish(self, uid, name, style, row):
+        try:
+            data = icon_data(row)
+            current = (name, style, data)
+            if self.applied.get(uid) == current and uid in self.icon_ids:
+                return True
+            action = native.NIM_MODIFY if uid in self.icon_ids else native.NIM_ADD
+            if self._apply_icon(action, uid, name, style, data):
+                self.icon_ids.add(uid)
+                self.applied[uid] = current
+                return True
+            if action == native.NIM_MODIFY:
+                self._remove(uid)
+        except (ValueError, OSError, TypeError, OverflowError):
+            self.applied.pop(uid, None)
+        return False
 
     def update_readings(self, rows):
-        # Publish an immutable snapshot. The native thread owns icon state;
-        # it never calls Tk and never consumes half-updated dictionaries.
-        self.pending_rows=tuple(rows)
-        if self.hwnd:U.PostMessageW(self.hwnd,UPDATE_ICONS,0,0)
+        snapshot = tuple(IconRow.freeze(r) for r in rows if r.present)
+        if snapshot == self.pending_rows and self.icons_added:
+            return
+        self.pending_rows = snapshot
+        if self.hwnd:
+            U.PostMessageW(self.hwnd, UPDATE_ICONS, 0, 0)
 
-    def _apply_icon(self, action, uID, key, title, style):
-        voltage=getattr(self,"voltages",{}).get(key)
-        band=getattr(self,"bands",{}).get(key,"")
-        if getattr(self,'stales',{}).get(key):
-            nid=self._nid(uID)
-            level,message=self.levels.get(key,(None,''))
-            nid.hIcon=win_icon.make_hicon(str(level) if level is not None else '—',(140,145,150),style)
-            nid.szTip=f'{title}：{message}；上次缓存，非当前电量'
-            return bool(native.SHELL32.Shell_NotifyIconW(action,ctypes.byref(nid)))
-        if (voltage is None and not band) or self.levels.get(key,(None,''))[0] is not None:
-            return super()._apply_icon(action,uID,key,title,style)
-        nid=self._nid(uID)
-        glyph,color={"高档":("H",(93,220,138)),"中档":("M",(245,196,81)),
-                     "低档":("L",(255,107,107))}.get(band,("V",(150,155,160)))
-        nid.hIcon=win_icon.make_hicon(glyph,color,style)
-        nid.szTip=(f"{title}：{band or '档位未知'} · {voltage:.2f} V；电压估算；缓存采样时间未知" if voltage is not None
-                   else f'{title}：{band}；设备原生粗略档位')
-        return bool(native.SHELL32.Shell_NotifyIconW(action,ctypes.byref(nid)))
+    def _apply_icon(self, action, uid, name, style, data):
+        glyph, color, info = data
+        nid = self._nid(uid)
+        nid.hIcon = win_icon.make_hicon(glyph, color, style)
+        if not nid.hIcon:
+            return False
+        nid.szTip = tooltip(name, info)
+        return bool(native.SHELL32.Shell_NotifyIconW(action, ctypes.byref(nid)))
 
     def open_ui(self):
         self.dashboard.messages.put(("action","show"))
@@ -249,16 +324,20 @@ class ResidentTray(native.TrayApp):
 
     def wnd_proc(self, hwnd, msg, wparam, lparam):
         if msg == self.messages.get("status"):
+            rows = self.pending_rows if hasattr(self.dashboard, "scan_id") else self.dashboard.rows
             return (1 | (2 if self.dashboard.visible else 0)
+                    | ((getattr(self.dashboard, "scan_id", 0) & 65535) << 40)
+                    | (512 if getattr(self.dashboard, "scan_error", "") else 0)
+                    | (1024 if getattr(self.dashboard, "headset_fresh", False) else 0)
                     | (4 if self.icons_added else 0) | (8 if self.dashboard.busy else 0)
                     | (16 if any(r.kind=="headset" and r.present and not r.stale and r.level is not None
-                                 for r in self.dashboard.rows) else 0)
-                    | (64 if any(r.protocol in ("zowie", "zowie-ew") and r.voltage is not None for r in self.dashboard.rows) else 0)
-                    | (128 if any(r.protocol=="razer" and r.level is not None for r in self.dashboard.rows) else 0)
+                                 for r in rows) else 0)
+                    | (64 if any(r.protocol in ("zowie", "zowie-ew") and r.voltage is not None for r in rows) else 0)
+                    | (128 if any(r.protocol=="razer" and r.level is not None for r in rows) else 0)
                     | (256 if self.device_notification else 0)
                     | (32 if self.dashboard.auto else 0)
-                    | (min(255,sum(r.present for r in self.dashboard.rows)) << 16)
-                    | (min(255,service.receiver_count(self.dashboard.rows)) << 24)
+                    | (min(255,sum(r.present for r in rows)) << 16)
+                    | (min(255,service.receiver_count(rows)) << 24)
                     | (min(255,len(self.icon_ids)) << 32))
         if msg == self.messages.get("show"):
             self.open_ui()
@@ -269,7 +348,9 @@ class ResidentTray(native.TrayApp):
         elif msg in (self.messages.get("exit"),self.msg_quit):
             self.dashboard.messages.put(("action","exit"))
         elif msg == 0x0219:  # WM_DEVICECHANGE; input remains on the Tk queue.
-            if int(wparam) in (7,0x8000,0x8004):
+            # DBT_DEVNODES_CHANGED also fires for unrelated network, audio
+            # and display changes. Use it only if HID registration failed.
+            if int(wparam) in (0x8000, 0x8004) or (wparam == 7 and not self.device_notification):
                 self.dashboard.messages.put(("action","devices_changed"))
             return 1
         elif msg == native.MSG_TRAY_CALLBACK:
@@ -280,6 +361,15 @@ class ResidentTray(native.TrayApp):
                 self.show_menu()
         elif msg == self.msg_reload:
             self.dashboard.messages.put(("action","reload"))
+        elif msg == native.WM_TIMER and wparam in (41, 42):
+            U.KillTimer(hwnd, wparam)
+            if wparam == 42:
+                self.applied.clear()
+            self.update_icons()
+        elif msg in (0x02E0, 0x007E, 0x001A):  # DPI, display, or settings changed
+            U.SetTimer(hwnd, 42, 350, None)
+        elif msg == 0x0218 and wparam in (7, 18):  # resume
+            self.dashboard.messages.put(("action", "devices_changed"))
         elif msg == UPDATE_ICONS:
             self.update_icons()
         elif msg == STOP_NATIVE:
@@ -316,7 +406,6 @@ class ResidentTray(native.TrayApp):
             U.DestroyWindow(hwnd)
         self.icon_ids.clear()
         win_icon.destroy_all()
-        win_icon.cleanup_files()
         tc.remove_pid()
 
 def run(background=False):
@@ -338,7 +427,7 @@ def run(background=False):
         from device_discovery import default_session
         from headset_notifications import HeadsetNotifications
         root = build_ui(start_hidden=background)
-        subscriptions = HeadsetNotifications()
+        subscriptions = HeadsetNotifications(root.dashboard.messages.wake.set)
         subscriptions.set_enabled(root.dashboard.auto)
         default_session.notifications = root.dashboard.notifications = subscriptions
         tray = ResidentTray(root.dashboard)

@@ -53,8 +53,10 @@ def main():
         results.append("重复双击启动：恢复已有面板，没有第二个后台实例")
         tc.post_to_tray(tc.MSG_HIDE)
         wait_for(lambda s:not s["panel_visible"] and not s["reading"],"隐藏后读取")
-        tc.post_to_tray(tc.MSG_REFRESH)
-        wait_for(lambda s:s["headset_readable"] and not s["reading"],"后台读取耳机电量")
+        prior = resident.runtime_status()["scan_id"]
+        check(tc.post_to_tray(tc.MSG_REFRESH), "刷新投递失败")
+        wait_for(lambda s:s["scan_id"] != prior and not s["scan_failed"] and
+                 s["headset_readable"] and s["headset_fresh"] and not s["reading"],"后台读取耳机电量", timeout=25)
         results.append("窗口隐藏时仍能直接读取耳机电量")
         wait_for(lambda s:s["mouse_voltage_readable"] and not s["reading"],"后台读取卓威电压")
         results.append("窗口隐藏时仍能读取卓威接收器电压缓存")
@@ -63,6 +65,7 @@ def main():
         original_set=tc._set_startup_approved
         original_clear=tc._clear_startup_approved
         original_legacy=tc._clear_legacy_autostart
+        original_legacy_enabled=tc.legacy_autostart_enabled
         original_frozen=tc.FROZEN
         original_executable=sys.executable
         try:
@@ -71,6 +74,7 @@ def main():
                 tc._set_startup_approved=lambda _enabled:None
                 tc._clear_startup_approved=lambda:None
                 tc._clear_legacy_autostart=lambda:False
+                tc.legacy_autostart_enabled=lambda:False
                 if len(sys.argv)>1:
                     tc.FROZEN=True
                     sys.executable=str(Path(sys.argv[1]).resolve())
@@ -84,6 +88,7 @@ def main():
             tc._set_startup_approved=original_set
             tc._clear_startup_approved=original_clear
             tc._clear_legacy_autostart=original_legacy
+            tc.legacy_autostart_enabled=original_legacy_enabled
             tc.FROZEN=original_frozen
             sys.executable=original_executable
         results.append("开机自启：真实快捷方式创建/参数读回/删除通过（临时测试目录）")

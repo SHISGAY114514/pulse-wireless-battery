@@ -1,6 +1,7 @@
 """Read U2-EW telemetry via the EW receiver's Setting to Share HID protocol."""
 
 from dataclasses import dataclass
+import time
 
 import hid_win as hw
 from device_identity import physical_groups
@@ -33,9 +34,23 @@ def _query(reader, writer, command):
     status_offset = {CONNECTION: 2, MODEL: 2, BATTERY: 5}[command]
     reader.drain()
     writer.write_output(bytes((8, 0xB4, command)).ljust(16, b"\0"), use_hidd=False)
-    reply = reader.read_input(timeout_ms=900)
-    if not reply or len(reply) != 16 or reply[0] != 9 or reply[status_offset] != 0xC8:
-        raise hw.HidError(f"EW 查询 {command:02X} 未收到有效回复")
+    end = time.monotonic() + 0.9
+    for _ in range(16):
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        reply = reader.read_input(timeout_ms=max(1, round(1000 * left)))
+        if not reply:
+            break
+        if reply[0] != 9:  # Only skip definitely unrelated report IDs.
+            continue
+        if len(reply) == 16 and reply[status_offset] == 0xC8:
+            return _payload(command, status_offset, reply)
+        break
+    raise hw.HidError(f"EW 查询 {command:02X} 未收到有效回复")
+
+
+def _payload(command, status_offset, reply):
     if command == CONNECTION and reply[1] not in (0, 1):
         raise hw.HidError("EW 连接状态无效")
     return reply[1:status_offset]
@@ -53,6 +68,8 @@ def read_status(items):
     with serialized(), hw.HidDevice(inputs[0].path) as reader, hw.HidDevice(
         outputs[0].path, write=True
     ) as writer:
+        reader.require_report(hw.HidP_Input, 9)
+        writer.require_report(hw.HidP_Output, 8)
         if not _query(reader, writer, CONNECTION)[0]:
             return Status(False)
         model = _query(reader, writer, MODEL)[0]
@@ -69,4 +86,4 @@ def read_status(items):
     level, charging = payload[2:]
     if level > 100 or not 3 <= voltage <= 5:
         raise hw.HidError("U2-EW 返回的电量或电压无效")
-    return Status(True, model, level, bool(charging), voltage)
+    return Status(True, model, level, {0: False, 1: True}.get(charging), voltage)

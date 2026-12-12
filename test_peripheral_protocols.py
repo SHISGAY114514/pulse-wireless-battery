@@ -224,7 +224,9 @@ class PeripheralLayoutTests(unittest.TestCase):
                 self.assertIn('高档',texts)
                 self.assertEqual(texts['8'],ui.MUTED)
                 self.assertTrue(any('非当前值' in t for t in texts))
-        finally:root.destroy()
+        finally:
+            root.update_idletasks()
+            root.destroy()
 
 
 if __name__=='__main__':unittest.main()

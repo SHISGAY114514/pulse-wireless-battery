@@ -25,6 +25,10 @@ def main():
     parser.add_argument("--refresh",action="store_true",help="让后台刷新电量")
     parser.add_argument("--debug",action="store_true",help=argparse.SUPPRESS)
     args=parser.parse_args()
+    if sum(map(bool, (args.show, args.hide, args.quit, args.refresh, args.background,
+                      args.status or args.status_file, args.autostart, args.install_links,
+                      args.once or args.json or args.json_file, args.list_zowie_models))) > 1:
+        parser.error("请选择一项运行操作")
     if args.list_zowie_models:
         if sys.stdout:
             print("auto: 未选择（仅读电压）")
@@ -34,7 +38,8 @@ def main():
     if args.zowie_model:
         cfg=tc.load_config()
         cfg["zowie_model"]=args.zowie_model
-        tc.save_config(cfg)
+        if not tc.save_config(cfg, fields=("zowie_model",)):
+            parser.error("无法保存型号，请检查设置文件和目录权限")
         tc.post_to_tray(tc.MSG_RELOAD)
     if args.status or args.status_file:
         from resident_app import runtime_status
@@ -46,8 +51,11 @@ def main():
             print(value)
         return
     if args.hide or args.quit or args.refresh:
-        tc.post_to_tray(tc.MSG_EXIT if args.quit else tc.MSG_HIDE if args.hide else tc.MSG_REFRESH)
-        return
+        if not tc.post_to_tray(tc.MSG_EXIT if args.quit else tc.MSG_HIDE if args.hide else tc.MSG_REFRESH):
+            if sys.stderr:
+                print("PULSE 未运行或操作投递失败", file=sys.stderr)
+            return 1
+        return 0
     if args.autostart:
         if args.autostart=="status":
             if sys.stdout:
@@ -57,11 +65,16 @@ def main():
             tc.post_to_tray(tc.MSG_RELOAD)
             if sys.stdout:
                 print("设置成功" if ok else "设置失败")
+            return 0 if ok else 1
         return
     if args.install_links:
-        print(json.dumps(tc.install_desktop_links(),ensure_ascii=False,indent=2))
-        return
+        result = tc.install_desktop_links()
+        if sys.stdout:
+            print(json.dumps(result,ensure_ascii=False,indent=2))
+        return int(bool(result["errors"]))
     if args.once or args.json or args.json_file:
+        if not args.json_file and not sys.stdout:
+            parser.error("窗口版请使用 --json-file 保存结果")
         rows=device_service.read_all()
         if args.json_file:
             from pathlib import Path
@@ -78,4 +91,4 @@ def main():
     run(background=args.background)
 
 if __name__=="__main__":
-    main()
+    sys.exit(main() or 0)

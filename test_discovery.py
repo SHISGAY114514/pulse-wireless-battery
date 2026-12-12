@@ -218,6 +218,7 @@ class DynamicLayoutTests(unittest.TestCase):
             ui.rows=[];ui.draw()
             self.assertIn('尚未发现电量设备',texts())
         finally:
+            root.update_idletasks()
             root.destroy()
 
 

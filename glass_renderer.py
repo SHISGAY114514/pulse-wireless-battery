@@ -65,6 +65,29 @@ def _curve(start, segments, scale=1.0, steps=24):
     return points
 
 
+def _stretch_center(image, width, height):
+    # Expand only the straight middle of a rounded mask/lip. Corners keep
+    # their exact 4x samples, including the antialiased shadow boundaries.
+    for axis, target in ((0, width), (1, height)):
+        w, h = image.size
+        n = image.size[axis]
+        if n == target:
+            continue
+        split = n // 2
+        extra = target - n
+        dst = Image.new(image.mode, (width, h) if axis == 0 else (w, height))
+        if axis == 0:
+            dst.paste(image.crop((0, 0, split, h)))
+            dst.paste(image.crop((split, 0, split+1, h)).resize((extra, h), Image.Resampling.NEAREST), (split, 0))
+            dst.paste(image.crop((split, 0, w, h)), (split+extra, 0))
+        else:
+            dst.paste(image.crop((0, 0, w, split)))
+            dst.paste(image.crop((0, split, w, split+1)).resize((w, extra), Image.Resampling.NEAREST), (0, split))
+            dst.paste(image.crop((0, split, w, h)), (0, split+extra))
+        image = dst
+    return image
+
+
 class GlassRenderer:
     """Create RGB backgrounds and RGBA panels/art with bounded LRU caches."""
 
@@ -189,10 +212,14 @@ class GlassRenderer:
             return self._background_image
         self._panels.clear()
         self._panel_source = None
-        self._background_size = (w, h)
+        target = (w, h)
+        # Bound transient memory for the diffuse backdrop. Foreground type,
+        # product artwork, panels and their contours stay at native resolution.
+        scale = min(1., 1440 / max(w, h))
+        w, h = _dimensions(w * scale, h * scale)
 
         # A small light field keeps resize work independent of monitor density.
-        fw = min(240, w)
+        fw = min(112, w)
         fh = min(240, max(1, round(fw * h / w)))
         field = Image.new("RGB", (fw, fh))
         pixels = []
@@ -210,8 +237,7 @@ class GlassRenderer:
         base = field.resize((w, h), Image.Resampling.BICUBIC).convert("RGBA")
 
         # Broad optical shadows need little detail.  Keep their expensive blur
-        # small, while rendering the separate crisp rims at 2x FINAL resolution
-        # even on a 4K display (never upscale a low-resolution contour).
+        # small. Render the curves separately at twice the field resolution.
         soft_scale = min(1., 480 / max(w, h))
         rw, rh = max(1, round(w * soft_scale)), max(1, round(h * soft_scale))
         shade = Image.new("RGBA", (rw, rh))
@@ -248,7 +274,10 @@ class GlassRenderer:
         ], steps=max(48, round(max(w, h) / 18)))
         draw.line(sweep, fill=(255, 255, 255, 150), width=max(4, round(rw * .003)), joint="curve")
         base.alpha_composite(rims.resize((w, h), _LANCZOS))
-        self._background_image = base.convert("RGB")
+        result = base.convert("RGB")
+        self._background_image = (result if result.size == target else
+                                  result.resize(target, Image.Resampling.BILINEAR))
+        self._background_size = target
         return self._background_image
 
     def panel(self, background, x, y, w, h, radius=24, tint="white"):
@@ -272,10 +301,14 @@ class GlassRenderer:
         source = background.convert("RGB") if background.mode != "RGB" else background
         # EXTENT's fractional crop bends the scene very slightly into the panel.
         inset_x, inset_y = min(5, w * .014), min(4, h * .014)
-        crop = source.transform((w, h), Image.Transform.EXTENT,
+        factor = min(1., 480 / max(w, h))
+        tiny = _dimensions(w*factor, h*factor)
+        crop = source.transform(tiny, Image.Transform.EXTENT,
                                 (x + inset_x, y + inset_y, x + w - inset_x, y + h - inset_y),
-                                resample=Image.Resampling.BICUBIC)
-        crop = crop.filter(ImageFilter.GaussianBlur(9)).convert("RGBA")
+                                resample=Image.Resampling.BILINEAR)
+        crop = crop.filter(ImageFilter.GaussianBlur(9 * factor)).convert("RGBA")
+        if tiny != (w, h):
+            crop = crop.resize((w, h), Image.Resampling.BILINEAR)
         color = (232, 252, 247, 120) if tint == "mint" else (255, 255, 255, 132)
         if tint == "blue":
             color = (236, 246, 255, 128)
@@ -291,13 +324,14 @@ class GlassRenderer:
                        for i in range(sheen.height)])
         crop.alpha_composite(sheen.resize((w, h), Image.Resampling.BILINEAR))
         s = _SUPERSAMPLE
-        mw, mh = w * s, h * s
+        tw, th = min(w, 2*radius+32), min(h, 2*radius+32)
+        mw, mh = tw * s, th * s
         mask = Image.new("L", (mw, mh))
         md = ImageDraw.Draw(mask)
         pad = min(3, max(0, min(w, h) // 10))
-        bounds = (pad * s, pad * s, (w - pad) * s - 1, (h - pad) * s - 1)
+        bounds = (pad * s, pad * s, (tw - pad) * s - 1, (th - pad) * s - 1)
         md.rounded_rectangle(bounds, radius=radius * s, fill=255)
-        mask = mask.resize((w, h), _LANCZOS)
+        mask = _stretch_center(mask.resize((tw, th), _LANCZOS), w, h)
         crop.putalpha(mask)
 
         result = Image.new("RGBA", (w, h))
@@ -329,7 +363,7 @@ class GlassRenderer:
                    fill=(114, 163, 174, 67), width=s)
             ed.line((left + r, bottom - s / 2, right - r, bottom - s / 2),
                     fill=(127, 169, 180, 42), width=max(1, round(s / 2)))
-        result.alpha_composite(edge.resize((w, h), _LANCZOS))
+        result.alpha_composite(_stretch_center(edge.resize((tw, th), _LANCZOS), w, h))
         return _remember(self._panels, key, result, 72, 64 * 1024 * 1024)
 
     def _device_source(self, variant):

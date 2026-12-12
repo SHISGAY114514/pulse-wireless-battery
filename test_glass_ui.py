@@ -40,6 +40,7 @@ class GlassDashboardTests(unittest.TestCase):
         # Cancel startup, resize and animation callbacks before destroying Tcl.
         for callback in self.root.tk.splitlist(self.root.tk.call("after", "info")):
             self.root.after_cancel(callback)
+        self.root.update_idletasks()
         self.root.destroy()
 
     @staticmethod

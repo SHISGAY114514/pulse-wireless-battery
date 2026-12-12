@@ -146,7 +146,25 @@ class Channel:
         return name,({0:'keyboard',1:'keyboard',3:'mouse',4:'mouse',5:'mouse'}.get(kind[0],'device') if kind else 'device')
 
 
-def read_status(items):
+def _label_slots(channel, results, names, path):
+    # Never cache feature indexes or battery readings across exchanges.
+    now = time.monotonic()
+    previous = names.copy()
+    names.clear()
+    for status in results:
+        key = (path, status.slot)
+        cached = previous.get(key)
+        if cached and now < cached[0] and status.note == cached[1]:
+            status.name, status.kind = cached[2:]
+            names[key] = cached
+            continue
+        channel.deadline = time.monotonic() + .8
+        status.name, status.kind = channel.name(status.slot)
+        if status.name:
+            names[key] = now + 180, status.note, status.name, status.kind
+
+
+def read_status(items, names=None):
     endpoints=[d for d in items if d.vid==0x046d and d.usage_page==0xff00]
     writers=sorted([d for d in endpoints if 7<=d.output_len<=65],key=lambda d:(d.usage!=1,d.output_len))
     inputs=sorted([d for d in endpoints if d.input_len>=7],key=lambda d:d.usage!=2)
@@ -178,7 +196,5 @@ def read_status(items):
             status=channel.battery(slot)
             if status:
                 results.append(status)
-        for status in results:
-            channel.deadline=time.monotonic()+.8
-            status.name,status.kind=channel.name(status.slot)
+        _label_slots(channel, results, names if names is not None else {}, writer.path)
         return results

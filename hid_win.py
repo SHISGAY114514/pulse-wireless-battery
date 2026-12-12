@@ -501,7 +501,7 @@ class HidInterface:
         return f"0x{self.usage_page:04X}:0x{self.usage:04X}"
 
 
-def enumerate_hid() -> list[HidInterface]:
+def enumerate_hid(cache=None) -> list[HidInterface]:
     """枚举系统里所有 HID 接口。"""
     result: list[HidInterface] = []
     hdev = setupapi.SetupDiGetClassDevsW(
@@ -519,7 +519,10 @@ def enumerate_hid() -> list[HidInterface]:
                 hdev, None, ctypes.byref(HID_GUID), index, ctypes.byref(iface)
             )
             if not ok:
-                break
+                error = ctypes.get_last_error()
+                if error == 259:  # ERROR_NO_MORE_ITEMS
+                    break
+                raise OSError(error, "HID 接口枚举中断")
             index += 1
 
             need = wintypes.DWORD(0)
@@ -527,7 +530,7 @@ def enumerate_hid() -> list[HidInterface]:
                 hdev, ctypes.byref(iface), None, 0, ctypes.byref(need), None
             )
             if not need.value:
-                continue
+                raise OSError(ctypes.get_last_error(), "无法确定 HID 接口信息长度")
             buf = ctypes.create_string_buffer(need.value)
             info=SP_DEVINFO_DATA()
             info.cbSize=ctypes.sizeof(info)
@@ -535,15 +538,21 @@ def enumerate_hid() -> list[HidInterface]:
             if not setupapi.SetupDiGetDeviceInterfaceDetailW(
                 hdev, ctypes.byref(iface), buf, need.value, None, ctypes.byref(info)
             ):
-                continue
+                raise OSError(ctypes.get_last_error(), "HID 接口信息读取中断")
             path = ctypes.cast(
                 ctypes.addressof(buf) + 4, ctypes.c_wchar_p
             ).value or ""
             if not path:
                 continue
 
-            item = _probe_interface(path)
-            item.group = _container_group(hdev,info) or _usb_parent_group(info.DevInst)
+            if cache is not None and path in cache:
+                result.append(cache[path])
+                continue
+            group = _container_group(hdev,info) or _usb_parent_group(info.DevInst)
+            # Resident already has a physical key. Keep the product label for
+            # classification, skip two USB string round trips per collection.
+            item = _probe_interface(path, compact=bool(group and cache is not None))
+            item.group = group
             if not item.group:
                 item.group = physical_group_key(path)
                 if item.serial:
@@ -551,10 +560,13 @@ def enumerate_hid() -> list[HidInterface]:
             result.append(item)
     finally:
         setupapi.SetupDiDestroyDeviceInfoList(hdev)
+    if cache is not None:
+        cache.clear()
+        cache.update((d.path, d) for d in result if not d.error and d.usage_page)
     return result
 
 
-def _probe_interface(path: str) -> HidInterface:
+def _probe_interface(path: str, *, compact=False) -> HidInterface:
     """打开一个 HID 接口并读取它的属性与能力表。"""
     vid, pid = _parse_vid_pid(path)
     item = HidInterface(
@@ -580,8 +592,9 @@ def _probe_interface(path: str) -> HidInterface:
             item.version = attrs.VersionNumber
 
         item.product = _wide_string(hid.HidD_GetProductString, handle)
-        item.manufacturer = _wide_string(hid.HidD_GetManufacturerString, handle)
-        item.serial = _wide_string(hid.HidD_GetSerialNumberString, handle)
+        if not compact:
+            item.manufacturer = _wide_string(hid.HidD_GetManufacturerString, handle)
+            item.serial = _wide_string(hid.HidD_GetSerialNumberString, handle)
 
         preparsed = ctypes.c_void_p()
         if hid.HidD_GetPreparsedData(handle, ctypes.byref(preparsed)) and preparsed:
@@ -606,6 +619,12 @@ def _probe_interface(path: str) -> HidInterface:
 # --------------------------------------------------------------------------
 # 句柄封装
 # --------------------------------------------------------------------------
+kernel32.WaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
+                                             wintypes.BOOL, wintypes.DWORD]
+kernel32.WaitForMultipleObjects.restype = wintypes.DWORD
+kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+
+
 class HidError(OSError):
     pass
 
@@ -643,12 +662,17 @@ class HidDevice:
         # 独立的异步读句柄（懒创建，专门用于收 Input Report）
         self._read_handle: Optional[int] = None
         self._read_event: Optional[int] = None
+        self._writer = None
 
     # -- 生命周期 ------------------------------------------------------
     def close(self) -> None:
         if getattr(self, "handle", None):
+            if self._writer:
+                handle, event = self._writer
+                kernel32.CloseHandle(event)
+                kernel32.CloseHandle(handle)
+                self._writer = None
             if self._read_handle:
-                kernel32.CancelIoEx(self._read_handle, None)
                 kernel32.CloseHandle(self._read_handle)
                 self._read_handle = None
             if self._read_event:
@@ -661,6 +685,7 @@ class HidDevice:
             self.handle = None
 
     def __enter__(self):
+        self._keep_writer = True
         return self
 
     def __exit__(self, *exc):
@@ -682,16 +707,18 @@ class HidDevice:
         """返回指定报告类型的“值”能力表。"""
         if not self._preparsed:
             return []
-        length = wintypes.USHORT(0)
-        hid.HidP_GetValueCaps(report_type, None, ctypes.byref(length), self._preparsed)
-        if not length.value:
+        count = {HidP_Input: self.caps.NumberInputValueCaps,
+                 HidP_Output: self.caps.NumberOutputValueCaps,
+                 HidP_Feature: self.caps.NumberFeatureValueCaps}[report_type]
+        if not count:
             return []
+        length = wintypes.USHORT(count)
         arr = (HIDP_VALUE_CAPS * length.value)()
         status = hid.HidP_GetValueCaps(
             report_type, ctypes.byref(arr), ctypes.byref(length), self._preparsed
         )
         if status != HIDP_STATUS_SUCCESS:
-            return []
+            raise HidError("HidP_GetValueCaps 失败")
         return [arr[i] for i in range(length.value)]
 
     # -- 报文读写 ------------------------------------------------------
@@ -707,7 +734,13 @@ class HidDevice:
         arr = (HIDP_BUTTON_CAPS * count)()
         status = hid.HidP_GetButtonCaps(report_type, ctypes.byref(arr),
                                      ctypes.byref(length), self._preparsed)
-        return list(arr[:length.value]) if status == HIDP_STATUS_SUCCESS else []
+        if status != HIDP_STATUS_SUCCESS:
+            raise HidError("HidP_GetButtonCaps 失败")
+        return list(arr[:length.value])
+
+    def require_report(self, kind, report_id):
+        if not any(c.ReportID == report_id for c in self.value_caps(kind) + self.button_caps(kind)):
+            raise HidError(f"当前接口没有声明报告 {report_id:02X}")
 
     def get_feature_report(self, report_id: int, length: Optional[int] = None) -> bytes:
         """读取一条 Feature Report，返回的 bytes[0] 是 report id。"""
@@ -743,42 +776,50 @@ class HidDevice:
         """发送 Output Report（data[0] 必须是 report id）。"""
         if not self.write_access:
             raise HidError("当前句柄没有写权限，无法发送 Output Report")
+        if not use_hidd and timeout_ms is None:
+            timeout_ms = 850
         if timeout_ms is not None:
             if use_hidd or timeout_ms < 1:
                 raise ValueError('限时输出仅支持异步 WriteFile，timeout_ms 必须为正数')
             self._write_output_timed(data, timeout_ms)
             return
-        buf = ctypes.create_string_buffer(bytes(data), len(data))
         if use_hidd:
+            buf = ctypes.create_string_buffer(bytes(data), len(data))
             if hid.HidD_SetOutputReport(self.handle, buf, len(data)):
                 return
-        written = wintypes.DWORD(0)
-        if not kernel32.WriteFile(self.handle, buf, len(data), ctypes.byref(written), None):
-            raise HidError(f"WriteFile 失败 (err={ctypes.get_last_error()})")
-        if written.value != len(data):
-            raise HidError('WriteFile 未发送完整 HID 报告')
+        self._write_output_timed(data, 850)
 
     def _write_output_timed(self, data: bytes, timeout_ms: int) -> None:
         """Keep a pending write off the synchronous handle used for metadata.
 
-        Cancellation must complete before freeing its OVERLAPPED/buffer. This
-        opt-in path leaves existing vendor transports unchanged.
+        Reuse the output handle/event only for consecutive commands inside
+        one context manager. Never hold a writer between polling rounds.
         """
-        handle = kernel32.CreateFileW(
-            self.path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, None,
-        )
-        if not handle or handle == INVALID_HANDLE_VALUE:
-            raise HidError(f'无法打开异步 HID 输出 (err={ctypes.get_last_error()})')
-        event = None
+        if getattr(self, "handle", None) and len(data) != self.caps.OutputReportByteLength:
+            raise HidError("输出长度与当前接口声明不符")
+        cached = getattr(self, "_writer", None)
+        if cached:
+            handle, event = cached
+            self._writer = None
+        else:
+            handle = kernel32.CreateFileW(
+                self.path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, None,
+            )
+            if not handle or handle == INVALID_HANDLE_VALUE:
+                raise HidError(f'无法打开异步 HID 输出 (err={ctypes.get_last_error()})')
+            event = None
         pending = False
         ov = OVERLAPPED()
-        buf = ctypes.create_string_buffer(bytes(data), len(data))
         written = wintypes.DWORD(0)
         try:
-            event = kernel32.CreateEventW(None, True, False, None)
+            buf = ctypes.create_string_buffer(bytes(data), len(data))
             if not event:
-                raise HidError('无法创建 HID 输出事件')
+                event = kernel32.CreateEventW(None, True, False, None)
+                if not event:
+                    raise HidError('无法创建 HID 输出事件')
+            elif not kernel32.ResetEvent(event):
+                raise HidError('无法重置 HID 输出事件')
             ov.hEvent = event
             if not kernel32.WriteFile(handle, buf, len(data), ctypes.byref(written), ctypes.byref(ov)):
                 if ctypes.get_last_error() != ERROR_IO_PENDING:
@@ -793,15 +834,18 @@ class HidDevice:
                     raise HidError(f'HID 输出未完成 (err={ctypes.get_last_error()})')
             if written.value != len(data):
                 raise HidError('WriteFile 未发送完整 HID 报告')
+            if getattr(self, "_keep_writer", False):
+                self._writer = handle, event
         finally:
             if pending:
                 kernel32.CancelIoEx(handle, ctypes.byref(ov))
                 kernel32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(written), True)
-            if event:
-                kernel32.CloseHandle(event)
-            kernel32.CloseHandle(handle)
+            if not getattr(self, "_writer", None):
+                if event:
+                    kernel32.CloseHandle(event)
+                kernel32.CloseHandle(handle)
 
-    def read_input(self, timeout_ms: int = 200,
+    def read_input(self, timeout_ms: Optional[int] = 200,
                    length: Optional[int] = None,
                    stop_flag: Optional[Callable[[], bool]] = None) -> Optional[bytes]:
         """读取一条 Input Report，超时返回 None。
@@ -814,7 +858,10 @@ class HidDevice:
         if not self.caps.InputReportByteLength:
             return None
         if not self._open_reader():
-            return None
+            raise HidError("无法打开 HID 输入，设备已拔出或访问受限")
+        stop_handle = getattr(stop_flag, "handle", None)
+        if timeout_ms is None and not stop_handle:
+            raise ValueError("无期限输入必须提供停止事件")
         if length is None:
             length = self.caps.InputReportByteLength
 
@@ -822,39 +869,55 @@ class HidDevice:
         ov = OVERLAPPED()
         ov.hEvent = self._read_event
         read = wintypes.DWORD(0)
-        kernel32.ResetEvent(self._read_event)
+        if not kernel32.ResetEvent(self._read_event):
+            raise HidError("无法重置 HID 输入事件")
 
         ok = kernel32.ReadFile(self._read_handle, buf, length,
                                ctypes.byref(read), ctypes.byref(ov))
         if ok:
+            if not read.value:
+                raise HidError("HID 输入为空")
             return buf.raw[: read.value]
-        if ctypes.get_last_error() != ERROR_IO_PENDING:
-            return None
+        error = ctypes.get_last_error()
+        if error != ERROR_IO_PENDING:
+            raise HidError(f"HID 读取失败 (err={error})")
 
-        deadline = time.monotonic() + max(timeout_ms, 1) / 1000.0
+        pending = True
         try:
+            deadline = None if timeout_ms is None else time.monotonic() + max(timeout_ms, 1) / 1000
             while True:
                 if stop_flag is not None and stop_flag():
-                    self._cancel_read(ov)
                     return None
-                remain = deadline - time.monotonic()
-                if remain <= 0:
-                    self._cancel_read(ov)
-                    return None
-                r = kernel32.WaitForSingleObject(
-                    self._read_event, int(min(remain, 0.2) * 1000) or 1)
-                if r == WAIT_FAILED:
-                    self._cancel_read(ov)
+                if deadline is None:
+                    wait_ms = 0xFFFFFFFF  # INFINITE, interrupted by stop_handle
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    wait_ms = max(1, int(remaining * 1000 + .999))
+                if stop_handle:
+                    events = (wintypes.HANDLE * 2)(self._read_event, stop_handle)
+                    r = kernel32.WaitForMultipleObjects(2, events, False, wait_ms)
+                    if r == WAIT_OBJECT_0 + 1:
+                        return None
+                else:
+                    step = min(wait_ms, 200) if stop_flag else wait_ms
+                    r = kernel32.WaitForSingleObject(self._read_event, step)
+                if r == WAIT_TIMEOUT:
+                    continue
+                if r != WAIT_OBJECT_0:
                     raise HidError('等待 HID 输入事件失败')
-                if r == WAIT_OBJECT_0:
-                    done = wintypes.DWORD(0)
-                    if kernel32.GetOverlappedResult(
-                            self._read_handle, ctypes.byref(ov),
-                            ctypes.byref(done), False):
-                        return buf.raw[: done.value]
-                    return None
+                done = wintypes.DWORD(0)
+                if not kernel32.GetOverlappedResult(
+                        self._read_handle, ctypes.byref(ov), ctypes.byref(done), False):
+                    raise HidError(f"HID 异步读取失败 (err={ctypes.get_last_error()})")
+                pending = False
+                if not done.value:
+                    raise HidError("HID 输入为空")
+                return buf.raw[: done.value]
         finally:
-            pass
+            if pending:
+                self._cancel_read(ov)
 
     def _cancel_read(self, ov: "OVERLAPPED") -> None:
         """取消挂起的异步读，保证句柄状态干净。"""

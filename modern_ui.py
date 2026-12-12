@@ -14,18 +14,51 @@ from headset_recovery import HeadsetRecovery
 from glass_view import GlassView, BG, SURFACE, INK, MUTED, CYAN, window_theme
 
 
+class Mailbox(queue.Queue):
+    """One idle event per burst. The native tray never blocks on Tcl."""
+    def __init__(self):
+        super().__init__()
+        self.wake = threading.Event()
+
+    def put(self, item, *args, **kwargs):
+        super().put(item, *args, **kwargs)
+        self.wake.set()
+
+    def bridge(self, view):
+        while not view.closed:
+            self.wake.wait()
+            self.wake.clear()
+            if view.closed:
+                return
+            try:
+                view.root.event_generate("<<PulseReady>>", when="tail")
+            except (RuntimeError, tk.TclError):
+                if not view.closed:
+                    self.wake.wait(.2)
+                    self.wake.set()
+
+
 class Dashboard(GlassView):
-    def __init__(self, root):
+    def __init__(self, root, *, resident=False):
         self.root=root
         root.title(tc.UI_TITLE)
-        root.geometry("1200x800")
-        root.minsize(1000,720)
+        area = ctypes.wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(area), 0):
+            width, height = area.right-area.left-24, area.bottom-area.top-56
+        else:
+            width, height = root.winfo_screenwidth()-32, root.winfo_screenheight()-96
+        root.geometry(f"{min(1200,width)}x{min(800,height)}")
+        root.minsize(min(1000,width), min(720,height))
         root.configure(bg=BG)
         window_theme(root)
         self._widget_theme()
         self.cfg=tc.load_config()
         self.rows=service.initial_readings()
-        self.messages=queue.Queue()
+        self.messages = Mailbox()
+        self._event_driven = resident
+        self.scan_id = self.last_scan = 0
+        self.scan_error = ""
+        self.queued_refresh = self.invalidate = self.headset_fresh = False
         self.notifications=None
         self.page="devices"
         self.busy=False
@@ -45,6 +78,15 @@ class Dashboard(GlassView):
         self.closed=False
         self.visible=root.state()!="withdrawn"
         self.c=tk.Canvas(root,bg=BG,highlightthickness=0,bd=0)
+        if height < 720:
+            scroll = ttk.Scrollbar(root, orient="vertical", command=self.c.yview)
+            scroll.pack(side="right", fill="y")
+            self.c.configure(yscrollcommand=scroll.set)
+            self.c.bind("<MouseWheel>",lambda e:self.c.yview_scroll(-int(e.delta/120),"units"))
+        if width < 1000 or (height < 720 and width < 1024):
+            scroll = ttk.Scrollbar(root, orient="horizontal", command=self.c.xview)
+            scroll.pack(side="bottom", fill="x")
+            self.c.configure(xscrollcommand=scroll.set)
         self.c.pack(fill="both",expand=True)
         self._init_glass()
         self.c.bind("<Configure>",self.resize)
@@ -52,9 +94,17 @@ class Dashboard(GlassView):
         root.bind("<Control-comma>",lambda _:self.navigate("settings"))
         root.bind("<Escape>",lambda _:self.navigate("devices"))
         root.protocol("WM_DELETE_WINDOW",self.close)
-        root.after(150,self.refresh)
-        root.after(180,self.pump)
-        self.draw()
+        if resident:
+            root.bind("<<PulseReady>>", self.pump)
+            root.after(0, self._start)
+        else:
+            self.draw()
+
+    def _start(self):
+        if not self.closed:
+            threading.Thread(target=self.messages.bridge, args=(self,), daemon=True,
+                             name="PULSE events").start()
+            self.refresh()
 
     def choose_model(self,row=None):
         if self.model_window and self.model_window.winfo_exists():
@@ -73,7 +123,7 @@ class Dashboard(GlassView):
         tk.Label(win,text=(row.name+" · 仅设置此接收器" if row else "单接收器默认型号；多接收器请在各自详情中设置。"),bg=BG,fg=MUTED,
                  font=("Microsoft YaHei UI",10)).pack(anchor="w",padx=26)
         names=["未选择（仅读电压）"]+list(profiles.PROFILES)
-        current=row.model if row else self.cfg['zowie_model']
+        current=(row.model or "auto") if row else self.cfg["zowie_model"]
         selected=tk.StringVar(value=names[list(profiles.MODEL_CHOICES).index(current)])
         combo=ttk.Combobox(win,textvariable=selected,values=names,state="readonly",style="Pulse.TCombobox",font=("Microsoft YaHei UI",12))
         combo.pack(fill="x",padx=26,pady=20)
@@ -93,178 +143,282 @@ class Dashboard(GlassView):
                 info.configure(text="正在读取设备，请稍后点击保存。")
                 return
             model=profiles.MODEL_CHOICES[names.index(selected.get())]
-            if row:
-                self.cfg['zowie_models']=dict(self.cfg['zowie_models'])
-                self.cfg['zowie_models'][row.key.split(':',1)[1]]=model
-            else:self.cfg["zowie_model"]=model
-            tc.save_config(self.cfg)
+            changes = ({"zowie_models": {row.key.split(":",1)[1]: model}} if row
+                       else {"zowie_model": model})
+            if not self._save(**changes):
+                info.configure(text=self.notice)
+                return
             win.destroy()
             self.draw()
             self.refresh()
         ttk.Button(win,text="保存并刷新",command=apply,style="Pulse.TButton").pack(side="bottom",anchor="e",padx=26,pady=22)
         update()
 
-    def set_interval(self,seconds):
-        self.cfg["interval"]=seconds
-        self.next_refresh=time.monotonic()+seconds
-        tc.save_config(self.cfg)
-        tc.post_to_tray(tc.MSG_RELOAD)
+    def _save(self, **changes):
+        saved = tc.save_config(changes, fields=tuple(changes))
+        if saved is None:
+            self.notice = "保存失败，请检查设置文件与目录权限"
+            if self.visible:
+                self.feedback(self.notice)
+            return False
+        self.cfg = saved
+        return True
+
+    def set_interval(self, seconds):
+        if self.cfg["interval"] == seconds or not self._save(interval=seconds):
+            return
+        self.next_refresh = time.monotonic() + seconds
         self.schedule()
         self.draw()
         self.feedback(f"刷新间隔已设为 {seconds} 秒")
 
     def toggle_auto(self):
-        self.auto=not self.auto
+        if not self._save(auto_refresh=not self.auto):
+            return
+        self.auto = self.cfg["auto_refresh"]
         if self.notifications:
             self.notifications.set_enabled(self.auto)
-        self.cfg["auto_refresh"]=self.auto
-        tc.save_config(self.cfg)
         self.schedule()
         self.draw()
         self.feedback("自动同步已开启" if self.auto else "自动同步已暂停")
 
     def toggle_boot(self):
-        desired=not tc.is_autostart_enabled()
-        ok=tc.set_autostart(desired)
-        self.cfg["autostart"]=tc.is_autostart_enabled()
-        tc.save_config(self.cfg)
-        self.notice=("已开启开机启动" if desired else "已关闭开机启动") if ok else "设置失败，请检查启动目录权限"
-        self.draw()
-        self.feedback(self.notice)
+        desired = not tc.is_autostart_enabled()
+        ok = tc.set_autostart(desired)
+        saved = self._save(autostart=tc.is_autostart_enabled())
+        if saved:
+            self.notice = ("已开启开机启动" if desired else "已关闭开机启动") if ok else "设置失败，请检查启动目录权限"
+        if self.visible:
+            self.draw()
+            self.feedback(self.notice)
 
     def reload_config(self):
-        self.cfg=tc.load_config()
-        self.auto=self.cfg["auto_refresh"]
+        previous = self.cfg
+        self.cfg = tc.load_config(strict=True)
+        self.auto = self.cfg["auto_refresh"]
         if self.notifications:
             self.notifications.set_enabled(self.auto)
+        if self.cfg["interval"] != previous["interval"]:
+            self.next_refresh = time.monotonic() + self.cfg["interval"]
         self.schedule()
-        self.draw()
-        self.refresh()
+        if self.visible:
+            self.draw()
+        if self._model_key(previous) != self._model_key(self.cfg):
+            self.refresh()
 
-    def refresh(self, retry_keys=None):
-        if self.busy or self.closed:
+    @staticmethod
+    def _model_key(cfg):
+        return cfg["zowie_model"], cfg["zowie_models"]
+
+    def refresh(self, retry_keys=None, *, periodic=False):
+        if self.closed:
+            return
+        if self.busy:
+            if retry_keys is None:
+                self.queued_refresh = True
             return
         if self.timer:
             self.root.after_cancel(self.timer)
-            self.timer=None
-        self.busy=True
+            self.timer = None
+        if retry_keys is None and self.discovery_timer:
+            self.root.after_cancel(self.discovery_timer)
+            self.discovery_timer = None
+            self.devices_dirty = False
+        self.busy = True
+        config = self.cfg.copy()
+        config["_periodic"] = periodic
+        reuse = periodic and bool(getattr(self.tray, "device_notification", None))
+        invalidate = getattr(self, "invalidate", False)
         if retry_keys is None:
-            self.notice=""
-            self.draw()
+            self.invalidate = False
+            self.notice = ""
+            self.reading_models = self._model_key(config)
+            self.scan_started = time.time()
+            if self.visible:
+                self.draw()
+
         def work():
             try:
-                rows=service.read_all() if retry_keys is None else service.retry_headsets(retry_keys)
-                self.messages.put(("readings",rows) if retry_keys is None
-                                  else ("headset_readings",(retry_keys,rows)))
+                if retry_keys is None:
+                    rows = service.read_all(progress=lambda batch: self.messages.put(("partial", batch)),
+                                            config=config, invalidate=invalidate, reuse=reuse)
+                    self.messages.put(("readings", rows))
+                else:
+                    self.messages.put(("headset_readings", (retry_keys, service.retry_headsets(retry_keys))))
             except Exception as exc:
-                self.messages.put(("error",(retry_keys,str(exc))))
-        threading.Thread(target=work,daemon=True).start()
+                self.messages.put(("error", (retry_keys, str(exc))))
+        threading.Thread(target=work, daemon=True, name="PULSE scan").start()
 
     def scheduled_refresh(self):
-        self.timer=None
-        if self.closed or not self.auto or self.busy:
+        self.timer = None
+        if self.closed or not self.auto or self.busy or self.devices_dirty:
             return
-        now=time.monotonic()
-        if now>=self.next_refresh:
-            self.refresh()
+        now = time.monotonic()
+        if now >= self.next_refresh:
+            self.refresh(periodic=True)
         else:
-            keys=self.recovery.due_keys(now)
-            if keys:self.refresh(retry_keys=keys)
-            else:self.schedule()
+            keys = self.recovery.due_keys(now)
+            if keys:
+                self.refresh(retry_keys=keys)
+            else:
+                self.schedule()
 
     def devices_changed(self):
-        self.devices_dirty=True
-        if self.discovery_timer:self.root.after_cancel(self.discovery_timer)
-        self.discovery_timer=self.root.after(750,self.refresh_devices)
+        self.devices_dirty = True
+        self.invalidate = True
+        if self.discovery_timer:
+            self.root.after_cancel(self.discovery_timer)
+        self.discovery_timer = self.root.after(450, self.refresh_devices)
 
     def refresh_devices(self):
-        self.discovery_timer=None
-        if self.closed or self.busy:return
-        self.devices_dirty=False
+        self.discovery_timer = None
+        if self.closed or self.busy:
+            return
+        self.devices_dirty = False
+        self.queued_refresh = False
         self.refresh()
 
     def schedule(self):
         if self.timer:
             self.root.after_cancel(self.timer)
-            self.timer=None
-        if self.auto and not self.closed and not self.busy:
-            delay=max(1,int((self.recovery.next_due(self.next_refresh)-time.monotonic())*1000))
-            self.timer=self.root.after(delay,self.scheduled_refresh)
+            self.timer = None
+        if self.auto and not self.closed and not self.busy and not self.devices_dirty:
+            delay = max(1, int((self.recovery.next_due(self.next_refresh)-time.monotonic())*1000 + .999))
+            self.timer = self.root.after(delay, self.scheduled_refresh)
 
-    def pump(self):
+    def _finish(self):
+        self.busy = False
+        if getattr(self, "queued_refresh", False) or self.devices_dirty:
+            if self.discovery_timer is None:
+                self.refresh_devices()
+        else:
+            self.schedule()
+
+    def _publish(self, *, draw=True):
+        if self.tray:
+            self.tray.update_readings(self.rows)
+        if getattr(self, "details_window", None) and self.details_window.winfo_exists():
+            self._refresh_details()
+        if draw and self.visible:
+            self.draw()
+
+    def _process(self, kind, payload):
+        if kind == "action":
+            if payload == "exit":
+                self.exit_app()
+                return
+            {"show":self.show, "hide":self.close, "refresh":self.refresh,
+             "autostart":self.toggle_boot, "reload":self.reload_config,
+             "devices_changed":self.devices_changed}[payload]()
+            return
+        if kind == "partial":
+            if getattr(self, "reading_models", None) != self._model_key(self.cfg):
+                return
+            # A fast receiver should not wait for an offline headset. Keep
+            # unrelated rows until the completed scan establishes removal.
+            self.merge_headset_reports(payload)
+            updates = {r.key:r for r in payload}
+            self.rows = [updates.pop(r.key, r) for r in self.rows] + list(updates.values())
+            self._publish()
+            return
+        if kind == "readings":
+            if getattr(self, "reading_models", self._model_key(self.cfg)) != self._model_key(self.cfg):
+                self.queued_refresh = True
+                self._finish()
+                return
+            self.scan_id = getattr(self, "scan_id", 0) + 1
+            self.last_scan = time.time()
+            self.scan_error = next((r.message for r in payload if r.key == "scan-error"), "")
+            self.notice = "设备扫描失败，请重试" if self.scan_error else ""
+            self.rows = [r for r in payload if r.present]
+            if hasattr(self, "_previous_levels"):
+                active = {r.key for r in self.rows}
+                self._previous_levels = {k:v for k,v in self._previous_levels.items() if k in active}
+            self.merge_headset_reports(self.rows)
+            self.headset_fresh = any(r.kind == "headset" and r.level is not None and not r.stale
+                                     and r.sampled_at >= getattr(self, "scan_started", 0) for r in self.rows)
+            now = time.monotonic()
+            self.next_refresh = now + self.cfg["interval"]
+            self.recovery.record(self.rows, now, full=True)
+            self._finish()
+            self._publish()
+        elif kind == "headset_readings":
+            retry_keys, payload = payload
+            self.merge_headset_reports(payload)
+            self.recovery.record(payload, time.monotonic(), requested=retry_keys)
+            updates = {r.key:r for r in payload}
+            changed = False
+            for index, row in enumerate(self.rows):
+                new = updates.get(row.key)
+                if new is None:
+                    continue
+                fields = ("level","online","charging","stale","present","message","source","attempts")
+                changed |= any(getattr(row,f) != getattr(new,f) for f in fields)
+                self.rows[index] = new
+            self._finish()
+            if changed:
+                self._publish()
+            elif self.visible and getattr(self, "_last_busy", False):
+                self.draw()
+        elif kind == "error":
+            retry_keys, reason = payload
+            if retry_keys is None:
+                self.scan_id = getattr(self, "scan_id", 0) + 1
+                self.headset_fresh = False
+                self.scan_error = reason
+                self.rows = []
+                self.next_refresh = time.monotonic() + self.cfg["interval"]
+            else:
+                self.recovery.defer(retry_keys, time.monotonic())
+            self.notice = "读取失败，请重试"
+            self._finish()
+            self._publish()
+
+    def pump(self, _event=None):
         if self.closed:
             return
         try:
-            while True:
-                kind,payload=self.messages.get_nowait()
-                if kind=="readings":
-                    # A CLI configuration change may race a read already in flight.
-                    self.busy=False
-                    zowie_rows=[r for r in payload if r.protocol=='zowie']
-                    if any(r.model and r.model!=self.cfg['zowie_models'].get(r.key.split(':',1)[1],
-                            self.cfg['zowie_model'] if len(zowie_rows)==1 else 'auto') for r in zowie_rows):
-                        self.refresh()
-                        continue
-                    self.merge_headset_reports(payload)
-                    self.rows=payload
-                    now=time.monotonic()
-                    self.next_refresh=now+self.cfg["interval"]
-                    self.recovery.record(payload,now,full=True)
-                    if self.tray:
-                        self.tray.update_readings(payload)
-                    self.schedule()
-                    if self.devices_dirty and self.discovery_timer is None:self.refresh_devices()
-                elif kind=="headset_readings":
-                    self.busy=False
-                    retry_keys,payload=payload
-                    self.merge_headset_reports(payload)
-                    self.recovery.record(payload,time.monotonic(),requested=retry_keys)
-                    updates={r.key:r for r in payload}
-                    changed=False
-                    for index,row in enumerate(self.rows):
-                        if row.key not in updates:continue
-                        new=updates[row.key]
-                        # Ignore timestamps when deciding whether to redraw/rebuild icons.
-                        fields=("level","online","charging","stale","present","message","source","attempts")
-                        changed |= any(getattr(row,f)!=getattr(new,f) for f in fields)
-                        self.rows[index]=new
-                    if changed and self.tray:self.tray.update_readings(self.rows)
-                    self.schedule()
-                    if self.devices_dirty and self.discovery_timer is None:self.refresh_devices()
-                    if not changed or not self.visible:continue
-                elif kind=="tray":
-                    self.tray_busy=False
-                    self.notice="托盘已启动" if payload else "托盘启动失败"
-                elif kind=="error":
-                    self.busy=False
-                    retry_keys,_=payload
-                    if retry_keys is None:
-                        self.next_refresh=time.monotonic()+self.cfg["interval"]
-                    else:
-                        self.recovery.defer(retry_keys,time.monotonic())
-                    self.notice="读取失败，请重试"
-                    self.schedule()
-                elif kind=="action":
-                    if payload=="exit":
-                        self.exit_app()
-                        return
-                    {"show":self.show,"hide":self.close,"refresh":self.refresh,
-                     "autostart":self.toggle_boot,"reload":self.reload_config,
-                     "devices_changed":self.devices_changed}[payload]()
-                self.draw()
-        except queue.Empty:
-            pass
-        changed=self.merge_headset_reports(self.rows)
-        if changed:
-            self.recovery.record(changed,time.monotonic())
-            if self.tray:self.tray.update_readings(self.rows)
-            self.schedule()
-            if self.visible:self.draw()
-        self.root.after(200,self.pump)
+            for _ in range(64):
+                try:
+                    kind, payload = self.messages.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._process(kind, payload)
+                except Exception as exc:
+                    self.notice = f"操作失败 · {type(exc).__name__}"
+                    if kind in ("readings", "headset_readings", "error") and self.busy:
+                        self.next_refresh = time.monotonic() + self.cfg["interval"]
+                        self._finish()
+                    if self.visible:
+                        self.feedback(self.notice)
+                if self.closed:
+                    return
+            changed = self.merge_headset_reports(self.rows)
+            if changed:
+                self.recovery.record(changed, time.monotonic())
+                self.schedule()
+                self._publish()
+        finally:
+            if not self.closed:
+                if not self.messages.empty():
+                    self.root.after_idle(self.pump)
+                elif not getattr(self, "_event_driven", False):
+                    self.root.after(500, self.pump)
 
     def merge_headset_reports(self, rows):
-        notifications=getattr(self, "notifications", None)
-        return notifications.merge(rows) if notifications and self.auto else []
+        notifications = getattr(self, "notifications", None)
+        if not notifications:
+            return []
+        for row in rows:
+            if self.auto and row.subscription and row.protocol == "mchose-headset":
+                generation = notifications.generation(row.key)
+                if generation != row.subscription:
+                    row.subscription = row.report_order = 0
+                    row.sampled_at = 0
+                    row.level = row.raw_level = row.online = row.charging = None
+                    row.message = "等待当前连接的电量报告"
+        return notifications.merge(rows) if self.auto else []
 
     def details(self,row):
         if self.details_window and self.details_window.winfo_exists():
@@ -276,13 +430,17 @@ class Dashboard(GlassView):
         win.configure(bg=BG)
         win.transient(self.root)
         window_theme(win)
-        tk.Label(win,text=row.name,font=("Microsoft YaHei UI",18,"bold"),
-                 bg=BG,fg=INK).pack(anchor="w",padx=25,pady=(22,8))
-        tk.Label(win,text=row.message,font=("Microsoft YaHei UI",10),
-                 bg=BG,fg=MUTED).pack(anchor="w",padx=25,pady=(0,15))
+        self.details_name = tk.Label(win,text=row.name,font=("Microsoft YaHei UI",18,"bold"),
+                 bg=BG,fg=INK)
+        self.details_name.pack(anchor="w",padx=25,pady=(22,8))
+        self.details_key = row.key
+        self.details_label = tk.Label(win, text=row.message, font=("Microsoft YaHei UI",10), bg=BG, fg=MUTED)
+        self.details_label.pack(anchor="w",padx=25,pady=(0,15))
+        self.model_button = None
         if row.protocol=='zowie':
-            ttk.Button(win,text="设置此接收器的鼠标型号",style='Pulse.TButton',
-                       command=lambda:self.choose_model(row)).pack(anchor='w',padx=25,pady=(0,12))
+            self.model_button = ttk.Button(win,text="设置此接收器的鼠标型号",style='Pulse.TButton',
+                       command=lambda:self.choose_model(self.detail_row))
+            self.model_button.pack(anchor='w',padx=25,pady=(0,12))
         frame=tk.Frame(win,bg=SURFACE)
         frame.pack(fill="both",expand=True,padx=25,pady=(0,25))
         body=tk.Text(frame,font=("Microsoft YaHei UI",10),wrap="word",
@@ -292,20 +450,44 @@ class Dashboard(GlassView):
         scrollbar.pack(side="right",fill="y")
         body.configure(yscrollcommand=scrollbar.set)
         body.pack(side="left",fill="both",expand=True)
+        self.details_body = body
+        self._refresh_details(row)
+
+    def _refresh_details(self, row=None):
+        if row is None:
+            row = next((r for r in self.rows if r.key == self.details_key), None)
+        self.detail_row = row
+        if self.model_button:
+            self.model_button.configure(state="normal" if row else "disabled")
+        if row:
+            self.details_name.configure(text=row.name)
+        body = self.details_body
+        position = body.yview()[0]
+        body.configure(state="normal")
+        body.delete("1.0", "end")
+        if row is None:
+            self.details_label.configure(text="设备已断开或本轮扫描失败")
+            body.configure(state="disabled")
+            return
+        self.details_label.configure(text=row.message)
+        self.details_window.title(row.name+" · 连接详情")
         lines=[f"设备标识：{row.usb_id}",f"连接方式：{row.connection}",
                f"数据来源：{row.source or '无电量数据'}"]
         if row.firmware:
             lines.append("固件："+row.firmware)
         if row.verification:
             lines.append("验证范围："+row.verification)
-        if row.protocol == 'zowie-ew' and row.voltage is not None:
+        if row.checked_at:
+            lines.append("最近查询时间："+time.strftime("%H:%M:%S",time.localtime(row.checked_at)))
+        if row.protocol != "zowie" and row.voltage is not None:
             lines.append(f"设备回报电压：{row.voltage:.2f} V")
         elif row.voltage is not None:
             lines += [f"最近接收电压：{row.voltage:.2f} V", "采样时间未知；不能直接换算为精确电量百分比。"]
         if row.level is not None:
             lines.append(f"{'上次电量（非当前值）' if row.stale else '设备电量'}：{row.level}%")
         if row.sampled_at:
-            lines.append('上次成功读取时间：'+time.strftime('%H:%M:%S',time.localtime(row.sampled_at)))
+            label = "最近状态报告" if row.protocol == "mchose-headset" else "上次成功读取"
+            lines.append(label+"时间："+time.strftime("%m-%d %H:%M:%S",time.localtime(row.sampled_at)))
         if row.raw_level is not None:
             lines.append(f"设备原始电量值：{row.raw_level}")
         if row.display_band and row.protocol=='zowie':
@@ -319,6 +501,7 @@ class Dashboard(GlassView):
                                          for d in row.interfaces]
         body.insert("1.0","\n".join(lines))
         body.configure(state="disabled")
+        body.yview_moveto(position)
 
     def close(self):
         """The title-bar close button hides the panel; the application stays alive."""
@@ -338,17 +521,20 @@ class Dashboard(GlassView):
     def show(self):
         if self.closed:
             return
+        mapped = self.root.winfo_ismapped()
         self.root.deiconify()
         self.visible=True
         self.root.lift()
         self.root.focus_force()
-        self.draw()
+        if mapped:
+            self.draw()
 
     def exit_app(self):
         if self.closed:
             return
         self._stop_motion()
         self.closed=True
+        self.messages.wake.set()
         if self.timer:
             self.root.after_cancel(self.timer)
         if self.discovery_timer:
@@ -369,5 +555,5 @@ def build_ui(start_hidden=False):
     icon=Path(__file__).with_name("pulse.ico")
     if icon.exists():
         root.iconbitmap(str(icon))
-    root.dashboard=Dashboard(root)
+    root.dashboard=Dashboard(root, resident=True)
     return root

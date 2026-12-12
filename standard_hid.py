@@ -76,16 +76,24 @@ def decode(dev, kind, report, caps):
 
 def has_battery_field(interfaces):
     for iface in interfaces:
+        previous = getattr(iface, "_battery_field", None)
+        if previous is True:
+            return True
+        if previous is False:
+            continue
         kinds = tuple(report_types(iface))
         if not kinds:
             continue
         try:
             with hw.HidDevice(iface.path) as dev:
-                if any(
+                found = any(
                     any(battery_fields(c))
                     for kind in kinds
                     for c in dev.value_caps(kind)
-                ):
+                )
+                if isinstance(iface, hw.HidInterface):
+                    iface._battery_field = found
+                if found:
                     return True
         except hw.HidError:
             continue
@@ -94,13 +102,17 @@ def has_battery_field(interfaces):
 
 def read(interfaces, input_timeout=0.15):
     for iface in interfaces:
+        if getattr(iface, "_battery_field", None) is False:
+            continue
         kinds = tuple(report_types(iface))
         if not kinds:
             continue
         try:
             with hw.HidDevice(iface.path) as dev:
+                found = False
                 for kind in kinds:
                     caps = [c for c in dev.value_caps(kind) if any(battery_fields(c))]
+                    found |= bool(caps)
                     getter = (
                         dev.get_feature_report
                         if kind == hw.HidP_Feature
@@ -119,13 +131,15 @@ def read(interfaces, input_timeout=0.15):
                     end = time.monotonic() + input_timeout
                     while time.monotonic() < end:
                         report = dev.read_input(
-                            timeout_ms=max(
-                                1, min(30, int((end - time.monotonic()) * 1000))
-                            )
+                            timeout_ms=max(1, round((end - time.monotonic()) * 1000))
                         )
+                        if not report:
+                            break
                         sample = decode(dev, kind, report, caps)
                         if sample:
                             return sample
+                if isinstance(iface, hw.HidInterface):
+                    iface._battery_field = found
         except hw.HidError:
             continue
     return None

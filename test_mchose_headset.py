@@ -173,8 +173,10 @@ class V9NotificationTests(unittest.TestCase):
 
     def test_sleep_from_query_supersedes_older_push_and_different_receiver(self):
         self.listener.record(10, proto.Status(100, True, True))
-        self.notifications.record_reply(self.key, 12, proto.Status(None, False, None))
-        self.listener.record(11, proto.Status(50, True, False))
+        old_order = self.listener.order
+        ticket = self.notifications.begin(self.key)
+        self.listener.record(12, proto.Status(None, False, None), order=ticket[1])
+        self.listener.record(11, proto.Status(50, True, False), order=old_order)
         failed = self.row(14)
         self.notifications.merge([failed])
         self.assertIsNone(failed.level)

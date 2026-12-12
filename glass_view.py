@@ -82,6 +82,8 @@ class GlassView:
         self._pointer = (-1, -1)
         self._previous_levels = {}
         self._last_busy = False
+        self._release_timer = None
+        self._toast_timer = None
         self._toast_until = 0
         self._toast_text = ''
         self._notice_seen = ''
@@ -221,7 +223,8 @@ class GlassView:
     def resize(self,_event):
         if self.resize_timer:
             self.root.after_cancel(self.resize_timer)
-        self.resize_timer=self.root.after(65,self.draw)
+        if self.visible:
+            self.resize_timer=self.root.after(125,self.draw)
 
     def navigate(self,page):
         if self.page == page:
@@ -232,8 +235,10 @@ class GlassView:
         self._enter_page()
 
     def draw(self):
-        if self.closed:
+        if self.closed or (getattr(self, "_event_driven", False) and not self.visible):
             return
+        if self.resize_timer:
+            self.root.after_cancel(self.resize_timer)
         self.resize_timer=None
         self._stop_motion()
         old_images=self._item_photos
@@ -250,6 +255,7 @@ class GlassView:
         self.c.delete('all')
         self.c.configure(cursor='')
         w,h=max(self.c.winfo_width(),1000),max(self.c.winfo_height(),720)
+        self.c.configure(scrollregion=(0,0,w,h))
         self._background=self.renderer.background(w,h)
         self._image(self._background,0,0)
         del old_images
@@ -290,10 +296,12 @@ class GlassView:
             box=self.c.bbox(item)
             if box and box[0]>=210 and box[1]>=130 and box[3]<h-42:
                 self.c.addtag_withtag('content',item)
-        last=max((r.checked_at for r in self.rows),default=0)
+        last=self.last_scan or max((r.checked_at for r in self.rows),default=0)
         stamp=time.strftime('%H:%M:%S',time.localtime(last)) if last else '等待首次同步'
         self._shape(x,h-30,5,5,fill=CYAN if self.auto else MUTED,kind='ellipse')
-        self.text(x+14,h-36,'正在同步设备…' if self.busy else f'最近查询  {stamp}',10,MUTED)
+        footer = "正在同步设备…" if self.busy else ("扫描失败" if self.scan_error else
+                  f"最近查询  {stamp}" if last else "等待首次同步")
+        self.text(x+14,h-36,footer,10,RED if self.scan_error else MUTED)
         self.text(w-32,h-36,'Ctrl + R  刷新    ·    Ctrl + ,  设置',10,MUTED,anchor='ne')
         if self._last_busy and not self.busy:
             self._toast_text=self.notice or '设备状态已更新'
@@ -308,7 +316,7 @@ class GlassView:
         self._ensure_motion()
 
     def _filtered_rows(self):
-        return [r for r in self.rows if self._filter=='all' or r.kind==self._filter]
+        return [r for r in self.rows if r.present and (self._filter=='all' or r.kind==self._filter)]
 
     def set_filter(self,kind):
         if kind==self._filter:
@@ -321,8 +329,8 @@ class GlassView:
     def draw_devices(self,x,w,h):
         c=self.c
         self.glass(x,141,w-x-32,69,22)
-        good=sum(r.available and not r.stale for r in self.rows)
-        values=[(f'{len(self.rows):02d}','已发现设备'),(f'{good:02d}','电量已同步'),
+        good=sum(r.present and r.available and not r.stale for r in self.rows)
+        values=[(f'{sum(r.present for r in self.rows):02d}','已发现设备'),(f'{good:02d}','电量已同步'),
                 (f'{service.receiver_count(self.rows):02d}','已连接接收器')]
         segment=(w-x-32)/3
         for i,(value,label) in enumerate(values):
@@ -348,14 +356,17 @@ class GlassView:
         if not visible:
             self.glass(x,230,w-x-32,card_h,28)
             self.device_art(x+(w-x-32)/2,336,'mouse',scale=.65)
-            self.text(x+(w-x-32)/2,425,'尚未发现电量设备' if not self.rows else '此分类暂无设备',23,INK,'bold',anchor='n')
-            self.text(x+(w-x-32)/2,469,'连接无线接收器并开启设备，PULSE 会自动发现。',12,MUTED,anchor='n')
+            empty = '尚未发现电量设备' if not self.rows else '此分类暂无设备'
+            self.text(x+(w-x-32)/2,425,'设备扫描失败' if self.scan_error else empty,23,INK,'bold',anchor='n')
+            hint = '请检查设备连接后点击“刷新电量”重试。' if self.scan_error else '连接无线接收器并开启设备，PULSE 会自动发现。'
+            self.text(x+(w-x-32)/2,469,hint,12,MUTED,anchor='n')
         # Categories stay below the device gallery so device names are immediately visible.
         fy=h-77
         for i,(kind,label) in enumerate([('all','全部'),('mouse','鼠标'),('keyboard','键盘'),('headset','耳机')]):
             self.button(x+i*73,fy,65,30,label,lambda k=kind:self.set_filter(k),
                 fill=LIME if self._filter==kind else SURFACE,color=CYAN if self._filter==kind else MUTED,tag='filter_'+kind)
         if pages>1:
+            self.text(w-183,fy+15,f'自动同步 · {self.cfg["interval"]} 秒' if self.auto else '自动同步已暂停',10,MUTED,anchor='e')
             self.button(w-159,fy,33,30,'‹',lambda:self.change_device_page(-1),tag='previous')
             self.text(w-96,fy+15,f'{self.device_page+1} / {pages}',11,MUTED,anchor='center')
             self.button(w-65,fy,33,30,'›',lambda:self.change_device_page(1),tag='next')
@@ -384,9 +395,10 @@ class GlassView:
         self._specular.append(dict(box=(x,y,x+w,y+h),shine=shine,refract=refract,pos=x+w/2))
         size=self._fit_text(row.name,w-42,17)
         self.text(x+21,y+19,row.name,size,INK,'bold',width=w-42)
-        label={'mouse':'无线鼠标','headset':'无线耳机','keyboard':'无线键盘','gamepad':'游戏手柄'}.get(row.kind,row.category or '无线设备')
+        label={'mouse':'鼠标','headset':'耳机','keyboard':'键盘','gamepad':'游戏手柄'}.get(row.kind,row.category or '外设')
         self.text(x+21,y+49,label,10,MUTED)
-        self.text(x+w-21,y+49,'2.4G' if row.receiver else 'USB' if 'USB' in row.connection else row.connection,9,MUTED,anchor='ne',family='Consolas')
+        connection = {'2.4G 无线':'2.4G','USB 有线':'USB','USB / 连接方式未确认':'连接方式未确认'}.get(row.connection,row.connection)
+        self.text(x+w-21,y+49,connection,9,MUTED,anchor='ne',family='Consolas')
         art_size=min(w-52,330,max(150,h-260))
         self.device_art(x+w/2,y+80+(h-270)/2,row.kind,accent,scale=art_size/184,
                         variant=device_art_variant(row))
@@ -403,7 +415,7 @@ class GlassView:
             self.text(x+w-21,ny+35,f'{row.voltage:.2f} V',13,MUTED,anchor='ne',family='Bahnschrift')
         note=(f'上次 {time.strftime("%H:%M",time.localtime(row.sampled_at))} · 非当前值' if row.stale and row.sampled_at else
             '上次电量 · 非当前值' if row.stale else
-            '缓存电压 · 采样时间未知' if row.protocol=='zowie' and row.voltage is not None else
+            '缓存电压 · 采样时间未知' if row.protocol=='zowie' and '-CW' not in row.model and row.voltage is not None else
             '正在充电' if row.charging else '设备原生档位' if row.display_band else
             '剩余电量' if row.level is not None else '设备电压' if row.voltage is not None else '尚未取得电量')
         self.text(x+23,y+h-118,note,10,MUTED)
@@ -414,14 +426,26 @@ class GlassView:
                 self._shape(bx+i*bw/3,by,bw/3-5,5,2,fill=col)
         else:
             self._shape(bx,by,bw,5,2,fill='#D7E4E5')
-            if row.level is not None:
+            if row.level is not None and row.level > 0:
                 fill=self._shape(bx,by,max(1,bw*row.level/100),5,2,fill=accent)
                 previous=self._previous_levels.get(row.key,row.level)
                 if previous!=row.level and not row.stale and not self._reduced_motion:
                     self._meters.append((fill,bx,by,bw,previous,row.level,time.monotonic()))
+            if row.level is not None:
                 self._previous_levels[row.key]=row.level
         c.create_line(x+21,y+h-64,x+w-21,y+h-64,fill='#D5E2E3')
         state='非当前值' if row.stale else '正在充电' if row.charging else '已同步' if row.available else '等待设备'
+        if not row.available:
+            if "不匹配" in row.verification:
+                state = "请重新选择型号"
+            elif row.online is False:
+                state = "休眠或离线"
+            elif "未适配" in row.message or "不支持" in row.message or row.protocol.startswith(("keyboard-compx", "keyboard-rk98")):
+                state = "暂未支持"
+            elif "选择" in row.message:
+                state = "请选择型号"
+            elif "失败" in row.message or row.attempts:
+                state = "未读到电量"
         dot=accent if row.available else AMBER
         self._shape(x+23,y+h-39,5,5,fill=dot,kind='ellipse')
         self.text(x+35,y+h-45,state,10,MUTED)
@@ -488,7 +512,16 @@ class GlassView:
         width=min(w-260,max(220,len(self._toast_text)*13+50))
         x=216+(w-248-width)/2
         self._shape(x,h-124,width,40,20,fill='#264E52',outline='#81BEB4',tags='toast')
-        self.text(x+width/2,h-104,'✓  '+self._toast_text,12,'#FFFFFF',anchor='center',tags='toast')
+        icon = "!  " if any(s in self._toast_text for s in ("失败", "无法", "未就绪")) else "✓  "
+        self.text(x+width/2,h-104,icon+self._toast_text,12,'#FFFFFF',anchor='center',tags='toast')
+        if self._toast_timer:
+            self.root.after_cancel(self._toast_timer)
+        self._toast_timer = self.root.after(max(1, int(1000*(self._toast_until-time.monotonic()))+1), self._expire_toast)
+
+    def _expire_toast(self):
+        self._toast_timer = None
+        self._delete("toast")
+        self._toast_until = 0
 
     def _hit(self,x,y):
         for region in reversed(self._regions):
@@ -497,7 +530,12 @@ class GlassView:
                 return region
         return None
 
+    def _canvas_event(self, event):
+        from types import SimpleNamespace
+        return SimpleNamespace(x=self.c.canvasx(event.x),y=self.c.canvasy(event.y))
+
     def _pointer_move(self,event):
+        event=self._canvas_event(event)
         self._pointer=(event.x,event.y)
         region=self._hit(event.x,event.y)
         key=region['key'] if region else None
@@ -516,6 +554,7 @@ class GlassView:
         self._ensure_motion()
 
     def _pointer_down(self,event):
+        event=self._canvas_event(event)
         self.c.focus_set()
         self._keyboard_focus=False
         self._draw_focus()
@@ -531,6 +570,7 @@ class GlassView:
             self._ensure_motion()
 
     def _pointer_up(self,event):
+        event=self._canvas_event(event)
         region=self._hit(event.x,event.y)
         key=self._pressed
         self._pressed=None
@@ -656,14 +696,15 @@ class GlassView:
             if now>=self._toast_until:
                 self._delete('toast')
                 self._toast_until=0
-            else:
-                active=True
         if active:
             self._animation=self.root.after(16 if self._entry or self._ripples else 33,self._tick)
 
     def _mapped(self,event):
         if event.widget is self.root and not self.closed:
             self.visible=True
+            if self._release_timer:
+                self.root.after_cancel(self._release_timer)
+                self._release_timer = None
             self.draw()
             self._enter_page()
 
@@ -671,6 +712,23 @@ class GlassView:
         if event.widget is self.root:
             self.visible=False
             self._stop_motion()
+            if not self.closed and not self._release_timer:
+                self._release_timer=self.root.after(15000,self._release_graphics)
+
+    def _release_graphics(self):
+        self._release_timer=None
+        if self.closed or self.visible:
+            return
+        self.c.delete("all")
+        self._item_photos.clear()
+        self._photos.clear()
+        self._photo_bytes=0
+        self._background=None
+        self.renderer=GlassRenderer()
+        self._regions.clear()
+        self._shape_specs.clear()
+        self._meters.clear()
+        self._specular.clear()
 
     def _destroyed(self,event):
         if event.widget is self.root:

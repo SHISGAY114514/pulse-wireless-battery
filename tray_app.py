@@ -1,50 +1,10 @@
-# -*- coding: utf-8 -*-
-"""tray_app.py —— 托盘电量监视器（纯 ctypes，无第三方依赖）
-
-界面约定
---------
-* 本文件提供原生窗口、托盘结构及兼容入口；新版行为由 resident_app.py 管理。
-* 兼容入口显示卓威无线鼠标的独立读数和漫步者 G5 MAX 的胶囊数字。
-  图标颜色随电量变化：绿 ≥60 / 黄 30-59 / 红 <30。
-* 右键图标显示打开面板、刷新、自启动和退出菜单。
-* 左键图标恢复已有面板。
-* 悬停显示 tooltip：设备名 + 电量 + 更新时间。
-
-其它
-----
-* 开机自启用「启动」文件夹里的快捷方式；打包版指向 PULSE.exe --background。
-* 低 CPU：SetTimer 驱动，空闲不轮询；读取在后台线程；默认 60 秒一轮。
-* **不写日志文件**：只有 `--debug` 时才往控制台打印。
-* ctypes 管理通知区域，Pillow 可用于抗锯齿数字，独立入口也支持点阵字形。
-
-启动：
-    pythonw tray_app.py        # 静默驻留（开机自启用的就是这个）
-    python  tray_app.py --debug   # 前台运行并打印过程信息（排查问题用）
-    python  tray_app.py --status
-    python  tray_app.py --quit
-"""
-
-from __future__ import annotations
-
-import argparse
+"""Win32 notification-area ABI and shared resident tray primitives."""
 import ctypes
-import json
 import sys
-import threading
-import time
-import traceback
 from ctypes import wintypes
 from typing import Optional
-
 import hid_win as hw
-import win_icon
 import tray_common as tc
-import device_service
-
-BASE_DIR = tc.BASE_DIR
-APP_NAME = tc.APP_NAME
-MUTEX_NAME = tc.MUTEX_NAME
-WND_CLASS = tc.WND_CLASS
 
 USER32 = tc.USER32
 KERNEL32 = tc.KERNEL32
@@ -153,62 +113,15 @@ KERNEL32.CreateMutexW.restype = ctypes.c_void_p
 KERNEL32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL,
                                   wintypes.LPCWSTR]
 
-TRAY_ICONS = [
-    # (uID, key, 提示名, 图标形式)
-    (1, "mouse", "卓威无线鼠标", win_icon.STYLE_NUMBER),
-    (2, "headset", "漫步者 G5 MAX", win_icon.STYLE_HEADSET),
-]
 
-
-# --------------------------------------------------------------------------
-# 设备读取（轻量版）
-# --------------------------------------------------------------------------
-def _find_iface(vid: int, usage_page: int, output_len: int = 0):
-    for d in hw.enumerate_hid():
-        if d.vid == vid and d.usage_page == usage_page:
-            if not output_len or d.output_len == output_len:
-                return d
-    return None
-
-
-def read_mouse() -> tuple[Optional[int], str]:
-    row = device_service.read_mouse(hw.enumerate_hid())
-    return row.level, row.message
-
-
-def read_headset() -> tuple[Optional[int], str]:
-    row = device_service.read_headset(hw.enumerate_hid())
-    return row.level, row.message
-
-
-# --------------------------------------------------------------------------
-# 托盘程序
-# --------------------------------------------------------------------------
 class TrayApp:
-    def __init__(self, debug: bool = False):
-        self.debug = debug
-        self.cfg = tc.load_config()
-        self.hwnd: Optional[int] = None
-        self.wndproc_ref = None
-        self.busy = False
-        self.levels = {k: (None, "正在读取…") for _, k, _, _ in TRAY_ICONS}
+    def __init__(self):
+        self.hwnd = None
         self.icons_added = False
         self.taskbar_created_msg = USER32.RegisterWindowMessageW("TaskbarCreated")
         self.msg_quit = USER32.RegisterWindowMessageW(tc.MSG_QUIT)
         self.msg_reload = USER32.RegisterWindowMessageW(tc.MSG_RELOAD)
-        self.log("启动，配置 = " + json.dumps(self.cfg, ensure_ascii=False))
 
-    # ---- 输出（默认不落盘）---------------------------------------------
-    def log(self, msg: str) -> None:
-        """只在 --debug 时输出到控制台。
-
-        默认**不写任何日志文件**（不占磁盘也不留痕）；需要排查问题时用
-        `python tray_app.py --debug` 前台跑一次就能看到全部输出。
-        """
-        if self.debug:
-            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
-
-    # ---- 图标 ----------------------------------------------------------
     @staticmethod
     def _color(level: Optional[int]) -> tuple[int, int, int]:
         if level is None:
@@ -228,227 +141,9 @@ class TrayApp:
         nid.uCallbackMessage = MSG_TRAY_CALLBACK
         return nid
 
-    def _apply_icon(self, action: int, uID: int, key: str, title: str,
-                    style: str) -> bool:
-        level, err = self.levels[key]
-        text = str(level) if level is not None else "--"
-        nid = self._nid(uID)
-        nid.hIcon = win_icon.make_hicon(text, self._color(level), style)
-        nid.szTip = (f"{title}：{level}%（{time.strftime('%H:%M:%S')} 更新）"
-                     if level is not None else f"{title}：{err or '未知'}")
-        return bool(SHELL32.Shell_NotifyIconW(action, ctypes.byref(nid)))
-
-    def add_icons(self) -> None:
-        for uID, key, title, style in TRAY_ICONS:
-            ok = self._apply_icon(NIM_ADD, uID, key, title, style)
-            self.log(f"NIM_ADD {title} -> {'ok' if ok else '失败'}")
-        self.icons_added = True
-
-    def update_icons(self) -> None:
-        if not self.icons_added:
-            self.add_icons()
-            return
-        for uID, key, title, style in TRAY_ICONS:
-            self._apply_icon(NIM_MODIFY, uID, key, title, style)
-
-    def remove_icons(self) -> None:
-        for uID, _, _, _ in TRAY_ICONS:
-            nid = self._nid(uID)
-            nid.uFlags = 0
-            SHELL32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
-        self.icons_added = False
-
-    # ---- 定时器 / 刷新 --------------------------------------------------
-    def apply_timer(self) -> None:
-        if not self.hwnd:
-            return
-        USER32.KillTimer(self.hwnd, 1)
-        USER32.SetTimer(self.hwnd, 1, int(self.cfg["interval"]) * 1000, None)
-
-    def apply_config(self) -> None:
-        """同步界面里改过的设置。
-
-        注意：开机自启这里**只读不改**——托盘绝不替用户动系统设置。
-        （早先的版本会自动"纠正"，结果一次读到不一致就把用户的启动项删了。）
-        """
-        new = tc.load_config()
-        changed = new["interval"] != self.cfg["interval"]
-        self.cfg = new
-        if changed:
-            self.log(f"刷新间隔 -> {new['interval']} 秒")
-            self.apply_timer()
-
-        actual = tc.is_autostart_enabled()
-        if bool(self.cfg.get("autostart")) != actual:
-            # 只把真实状态写回配置，让界面上的勾选和任务管理器保持一致
-            self.cfg["autostart"] = actual
-            tc.save_config(self.cfg)
-            self.log(f"开机自启实际为 {actual}，已同步到配置（未改动系统设置）")
-
-    def refresh_now(self) -> None:
-        if self.busy or not self.hwnd:
-            return
-        self.busy = True
-        threading.Thread(target=self._worker, args=(self.hwnd,), daemon=True).start()
-
-    def _worker(self, hwnd: int) -> None:
-        try:
-            for row in device_service.read_all():
-                self.levels[row.key] = (row.level, row.message)
-        except Exception:
-            self.log("读取异常:\n" + traceback.format_exc())
-        USER32.PostMessageW(hwnd, MSG_REFRESH_DONE, 0, 0)
-
-    def on_refresh_done(self) -> None:
-        self.busy = False
-        m, h = self.levels["mouse"], self.levels["headset"]
-        self.log(f"刷新完成：鼠标={m[0]}（{m[1] or 'ok'}） 耳机={h[0]}（{h[1] or 'ok'}）")
-        self.update_icons()
-
-    # ---- 打开简洁界面 ---------------------------------------------------
-    def open_ui(self) -> None:
-        hwnd = tc.ui_hwnd()
-        if hwnd:
-            USER32.ShowWindow(hwnd, SW_RESTORE)
-            USER32.SetForegroundWindow(hwnd)
-            self.log("简洁界面已在前台")
-            return
-        import subprocess
-        try:
-            subprocess.Popen(tc.panel_command(),
-                             cwd=BASE_DIR, creationflags=0x00000008)
-            self.log("已打开简洁界面")
-        except Exception as e:
-            self.log(f"打开界面失败：{e}")
-
-    def quit(self) -> None:
-        self.log("退出")
-        self.remove_icons()
-        try:
-            win_icon.destroy_all()
-            win_icon.cleanup_files()
-        except Exception:
-            self.log("清理图标时出错（忽略）：\n" + traceback.format_exc())
-        if self.hwnd:
-            # DestroyWindow 会触发 WM_DESTROY -> PostQuitMessage，消息循环随之结束
-            USER32.DestroyWindow(self.hwnd)
-
-    # ---- 窗口过程 -------------------------------------------------------
-    def wnd_proc(self, hwnd, msg, wparam, lparam):
-        if msg == MSG_TRAY_CALLBACK:
-            event = int(lparam) & 0xFFFF
-            if event == WM_RBUTTONUP:
-                self.open_ui()                     # 右键：直接打开界面
-            elif event in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
-                self.refresh_now()                 # 左键：立刻刷新
-            return 0
-        if msg == MSG_REFRESH_DONE:
-            self.on_refresh_done()
-            return 0
-        if msg == WM_TIMER:
-            self.apply_config()                    # 顺手同步一下界面里改的设置
-            self.refresh_now()
-            return 0
-        if msg == self.msg_quit:
-            self.quit()
-            return 0
-        if msg == self.msg_reload:
-            self.apply_config()
-            return 0
-        if msg == self.taskbar_created_msg:
-            self.log("任务栏重建，重新添加图标")
-            self.add_icons()
-            return 0
-        if msg == WM_DESTROY:
-            # 重要：销毁窗口后必须让消息循环退出，否则进程会残留成"僵尸"
-            # ——它已经没有窗口/图标了，却还占着单实例锁，导致托盘再也起不来。
-            USER32.PostQuitMessage(0)
-            return 0
-        return USER32.DefWindowProcW(hwnd, msg, wparam, lparam)
-
-    # ---- 启动 ----------------------------------------------------------
-    def run(self) -> int:
-        hinst = KERNEL32.GetModuleHandleW(None)
-        self.wndproc_ref = WNDPROC(self.wnd_proc)
-        wc = WNDCLASSEXW()
-        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
-        wc.lpfnWndProc = self.wndproc_ref
-        wc.hInstance = hinst
-        wc.lpszClassName = WND_CLASS
-        if not USER32.RegisterClassExW(ctypes.byref(wc)):
-            err = ctypes.get_last_error()
-            if err not in (0, 1410):
-                self.log(f"RegisterClassExW 失败 err={err}")
-                return 1
-
-        hwnd = USER32.CreateWindowExW(0, WND_CLASS, APP_NAME, 0, 0, 0, 0, 0,
-                                      None, None, hinst, None)
-        if not hwnd:
-            self.log(f"CreateWindowExW 失败 err={ctypes.get_last_error()}")
-            return 1
-        self.hwnd = hwnd
-
-        self.add_icons()
-        self.apply_config()
-        self.apply_timer()
-        self.refresh_now()
-
-        msg = MSG()
-        while USER32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            USER32.TranslateMessage(ctypes.byref(msg))
-            USER32.DispatchMessageW(ctypes.byref(msg))
-        self.log("消息循环结束")
-        return 0
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="托盘电量监视器")
-    parser.add_argument("--debug", action="store_true", help="前台运行并输出日志")
-    parser.add_argument("--status", action="store_true", help="打印当前状态")
-    parser.add_argument("--quit", action="store_true", help="让正在运行的实例退出")
-    args = parser.parse_args()
-
-    if args.status:
-        print("配置：", json.dumps(tc.load_config(), ensure_ascii=False))
-        print("开机自启：", tc.is_autostart_enabled())
-        print("启动命令：", tc.autostart_command())
-        print("托盘是否在运行：", tc.is_tray_running())
-        return 0
-    if args.quit:
-        ok = tc.post_to_tray(tc.MSG_QUIT)
-        print("已通知托盘退出" if ok else "托盘没在运行")
-        return 0
-
-    # 单实例
-    KERNEL32.CreateMutexW(None, False, MUTEX_NAME)
-    if ctypes.get_last_error() == 183:
-        if tc.is_tray_running():
-            # 真有一个正常实例在跑：让它重读配置
-            tc.post_to_tray(tc.MSG_RELOAD)
-            print("已经在运行了（托盘里两个数字图标就是它；右键图标打开界面）")
-            return 0
-        # 有人占着锁但已经没有窗口 —— 上一版留下的僵尸进程，清掉后继续启动
-        tc.cleanup_zombie()
-
-    tc.write_pid()
-
-    try:
-        USER32.SetProcessDPIAware()            # 图标不糊
-    except Exception:
-        pass
-
-    app = TrayApp(debug=args.debug)
-    try:
-        return app.run()
-    except Exception:
-        traceback.print_exc()
-        return 1
-    finally:
-        tc.remove_pid()
-
 
 if __name__ == "__main__":
-    # Source-mode entry also uses the persistent combined application.
-    sys.argv.insert(1,"--background")
-    from pulse_app import main as resident_main
-    sys.exit(resident_main() or 0)
+    from pulse_app import main
+    if len(sys.argv) == 1 or sys.argv[1:] == ["--debug"]:
+        sys.argv.insert(1, "--background")
+    sys.exit(main() or 0)

@@ -11,6 +11,8 @@
 
 [快速开始](#快速开始) · [支持设备](#当前支持) · [项目来源](#项目来源与改动) · [协议说明](docs/PROTOCOLS.md) · [参与贡献](CONTRIBUTING.md) · [更新记录](CHANGELOG.md)
 
+**v1.2.2** 的常驻进程优先使用 Windows 的 HID 插拔通知和耳机上报。正常使用无需安装驱动，也无需管理员权限。详见[后台开销与兼容性验证](docs/OPTIMIZATION.md)。
+
 ## 项目来源与改动
 
 | 来源 | 对本项目的贡献 |
@@ -32,7 +34,7 @@
 - 按 Windows 物理设备合并 HID 集合，卡片、计数和托盘随设备增删；三张卡片同屏，更多设备分页。
 - 关闭面板后继续在后台运行，点击托盘可恢复已有窗口。
 - 支持开机自启动、单实例启动和彻底退出。
-- 首次未取得电量时显示不可用。开启自动同步后，V9 Turbo+ 按最近一次报告正常显示百分比和充电状态，后续查询超时仍保留显示。收到休眠报告后清空电量，拔出接收器后移除卡片。迈从鼠标休眠的旧值仍限时灰显并标注“非当前值”。
+- 首次未取得电量时显示不可用。开启自动同步后，V9 Turbo+ 按最近一次报告正常显示百分比和充电状态，查询未获新报告且上次数据超过 90 秒时灰显旧值。收到休眠报告后清空电量，拔出接收器后移除卡片。迈从鼠标休眠的旧值仍限时灰显并标注“非当前值”。
 - 运行时使用 Python、tkinter、Windows API 与 Pillow；便携版已包含所需依赖。
 
 ## 当前支持
@@ -104,7 +106,7 @@ python pulse_app.py
 
 FK、ZA13、S2、U2DW 和早期 U2 固件采用不同阈值，首次显示为 ≤3.73 V 低、3.74–3.80 V 中、≥3.81 V 高。应用按所选型号和已核对固件启用规则；详情会显示量化边界的灯档歧义和验证范围。[固件证据与复核方法](docs/ZOWIE_SUPPORT.md)包含 11 个镜像哈希及离线执行脚本。
 
-**软件每 60 秒查询一次，不代表鼠标每 60 秒上报一次。** 电脑读取的是接收器缓存，界面更新时间是查询时间，实际采样时间未知；查询不能强制鼠标重新采样。固件实际无线电压上报周期尚未确定。鼠标版本为零、前后不一致或读取失败时隐藏电压和档位。
+**软件默认每 60 秒查询一次，不代表鼠标每 60 秒上报一次。** 电脑读取的是接收器缓存，界面更新时间是查询时间，实际采样时间未知；查询不能强制鼠标重新采样。固件实际无线电压上报周期尚未确定。鼠标版本为零、前后不一致或读取失败时隐藏电压和档位。
 
 更多命令格式、缓存行为和固件分析边界见 [协议说明](docs/PROTOCOLS.md)。
 
@@ -124,6 +126,8 @@ python pulse_app.py --autostart on
 python pulse_app.py --autostart off
 python pulse_app.py --quit
 ```
+
+便携版是无控制台窗口的程序。使用 `PULSE.exe --status-file status.json` 可读取常驻状态，不会向设备发出查询。`PULSE.exe --once --json-file readings.json` 会直接查询设备，文件包含设备信息，分享前请检查。自动化刷新可先记下 `scan_id`，发送 `--refresh` 后等待序号变化、`reading` 和 `scan_failed` 均为假。判断本轮是否收到新的耳机电量时检查 `headset_fresh`。
 
 `my_devices.py` 是兼容入口，`app.py` 保留上游完整 HID 调试界面。常规使用请使用 PULSE 入口。
 
@@ -150,6 +154,7 @@ python -m pip install -r requirements-build.txt
 python -m PyInstaller --noconfirm PULSE.spec
 # 构建结果：dist/PULSE.exe
 python test_resident_lifecycle.py dist/PULSE.exe
+python -O tools/package_release.py
 ```
 
 ## 源码结构

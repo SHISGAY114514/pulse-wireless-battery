@@ -23,7 +23,7 @@ from typing import Callable, Optional
 
 import darkrim_proto as drp
 from hid_transport import serialized
-from hid_win import HidDevice, HidError, HidInterface, HidP_Feature, HidP_Input
+from hid_win import HidDevice, HidError, HidInterface, HidP_Feature, HidP_Input, HidP_Output
 
 USER_PROTOCOL_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "protocols_user.json"
@@ -357,7 +357,7 @@ def _read_report_after_request(
             if last != bytes(body) and (not spec.expect or _matches(last, spec.expect)):
                 return last
             continue
-        dev.write_output(bytes(body))
+        dev.write_output(bytes(body), use_hidd=False)
         time.sleep(spec.wait_ms / 1000.0)
         end = time.monotonic() + 0.6
         while time.monotonic() < end:
@@ -377,6 +377,10 @@ def _parse_spec_response(
         return BatteryResult(
             False, source=spec.name, detail="回复报告 ID 或命令标记不匹配", raw=report
         )
+    # Built-in output replies are complete input reports, not arbitrary prefixes.
+    expected = getattr(iface, "input_len", 0) if kind == "output" else spec.length
+    if spec in BUILTIN_PROTOCOLS and len(report) < (expected or spec.length):
+        return BatteryResult(False, source=spec.name, detail="厂商回复截断", raw=report)
     if len(report) <= spec.level_offset:
         return BatteryResult(
             ok=False,
@@ -440,8 +444,23 @@ def strategy_vendor_protocol(
     last = None
     for spec in specs:
         kind = spec.mode or ("feature" if iface.feature_len else "output")
+        if spec in BUILTIN_PROTOCOLS:
+            length = iface.feature_len if kind == "feature" else iface.output_len
+            if length != spec.length or getattr(iface, "reserved", False):
+                continue
         try:
             with serialized([iface]), HidDevice(iface.path, write=True) as dev:
+                if spec in BUILTIN_PROTOCOLS:
+                    kind_id = HidP_Feature if kind == "feature" else HidP_Output
+                    caps = dev.value_caps(kind_id) + dev.button_caps(kind_id)
+                    if not any(c.ReportID == spec.report_id for c in caps):
+                        continue
+                    if kind == "output":
+                        inputs = dev.value_caps(HidP_Input) + dev.button_caps(HidP_Input)
+                        if iface.input_len <= spec.level_offset or not any(
+                            c.ReportID == spec.report_id for c in inputs
+                        ):
+                            continue
                 report = _read_report_after_request(dev, spec, kind)
                 if not report:
                     last = BatteryResult(

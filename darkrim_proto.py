@@ -147,7 +147,7 @@ def query(dev: HidDevice, seq: int, tlv_type: int, ch: int = CH_LOCAL,
     """发一条 TLV 查询（len=0），把这一轮回复都收回来。"""
     if dev.caps.InputReportByteLength:
         dev.drain()
-    dev.write_output(build_frame(seq, bytes([tlv_type, 0x00]), ch=ch, sub=sub))
+    dev.write_output(build_frame(seq, bytes([tlv_type, 0x00]), ch=ch, sub=sub), use_hidd=False)
     frames: list[Frame] = []
     end = time.monotonic() + timeout
     while time.monotonic() < end:

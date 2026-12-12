@@ -22,12 +22,12 @@ class RecoveryPolicyTests(unittest.TestCase):
         policy = HeadsetRecovery()
         row = headset()
         policy.record([row], 0, full=True)
-        self.assertEqual(policy.next_due(600), 5)
-        self.assertEqual(policy.due_keys(4.99), set())
-        self.assertEqual(policy.due_keys(5), {row.key})
-        policy.record([row], 5)
         self.assertEqual(policy.next_due(600), 10)
-        policy.record([replace(row, level=0, online=True)], 10)
+        self.assertEqual(policy.due_keys(9.99), set())
+        self.assertEqual(policy.due_keys(10), {row.key})
+        policy.record([row], 10)
+        self.assertEqual(policy.next_due(600), 40)
+        policy.record([replace(row, level=0, online=True)], 40)
         self.assertEqual(policy.next_due(600), 600)
         self.assertFalse(policy.pending)
 
@@ -39,20 +39,20 @@ class RecoveryPolicyTests(unittest.TestCase):
             now = policy.next_due(3601)
             attempts.append(now)
             policy.record([headset()], now)
-        self.assertEqual(attempts[:4], [5, 10, 25, 40])
-        self.assertLessEqual(len(attempts), 242)
-        self.assertEqual(set(b-a for a, b in zip(attempts[2:], attempts[3:])), {15})
+        self.assertEqual(attempts[:4], [10, 40, 100, 160])
+        self.assertLessEqual(len(attempts), 61)
+        self.assertEqual(set(b-a for a, b in zip(attempts[2:], attempts[3:])), {60})
         self.assertEqual(policy.pending["v9"].failures, 3)
 
     def test_multiple_devices_failure_recovery_and_unplug_are_independent(self):
         policy = HeadsetRecovery()
         policy.record([headset("a"), headset("b")], 0, full=True)
         policy.record([headset("a", 80)], 5)
-        self.assertEqual(policy.due_keys(5), {"b"})
+        self.assertEqual(policy.due_keys(10), {"b"})
         policy.record([headset("a", 80)], 6, full=True)
         self.assertFalse(policy.pending)
         policy.record([headset("a", online=False)], 7)
-        self.assertEqual(policy.next_due(60), 12)
+        self.assertEqual(policy.next_due(60), 17)
 
     def test_unrelated_stale_absent_and_missing_endpoint_results(self):
         policy = HeadsetRecovery()
@@ -67,7 +67,7 @@ class RecoveryPolicyTests(unittest.TestCase):
         policy.record([headset()], 0)
         policy.defer({"v9", "removed"}, 5)
         self.assertFalse(policy.due_keys(5))
-        self.assertEqual(policy.next_due(60), 20)
+        self.assertEqual(policy.next_due(120), 65)
 
 
 class TargetedReadTests(unittest.TestCase):
@@ -129,13 +129,13 @@ class ResidentRecoveryTests(unittest.TestCase):
     def test_timer_selects_targeted_retry_and_prioritizes_full_scan(self):
         ui = self.dashboard()
         ui.refresh = MagicMock()
-        with patch.object(modern_ui.time, "monotonic", return_value=5):
+        with patch.object(modern_ui.time, "monotonic", return_value=10):
             ui.scheduled_refresh()
         ui.refresh.assert_called_once_with(retry_keys={"v9"})
         ui.refresh.reset_mock()
         with patch.object(modern_ui.time, "monotonic", return_value=60):
             ui.scheduled_refresh()
-        ui.refresh.assert_called_once_with()
+        ui.refresh.assert_called_once_with(periodic=True)
 
     def test_auto_pause_close_and_busy_never_start_retry_worker(self):
         for attr, value in (("auto", False), ("closed", True), ("busy", True)):
@@ -171,7 +171,7 @@ class ResidentRecoveryTests(unittest.TestCase):
         ui.draw.assert_not_called()
         ui.tray.update_readings.assert_not_called()
         self.assertEqual(ui.next_refresh, 60)
-        self.assertEqual(ui.recovery.next_due(60), 10)
+        self.assertEqual(ui.recovery.next_due(60), 35)
 
     def test_due_full_scan_survives_retry_in_flight_and_error(self):
         for message in (("headset_readings", ({"v9"}, [headset()])),

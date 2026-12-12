@@ -28,9 +28,10 @@ def standard_status(interfaces):
 
 
 def read_zowie_ew(items, group):
+    d = next(d for d in items if (d.vid, d.pid) in zowie_ew.RECEIVER_IDS)
     row = ds.Reading(
         "zowie-ew:" + device_key(group), "ZOWIE EW 接收器", "无线游戏鼠标",
-        items[0].vid_pid, receiver=True, kind="mouse", protocol="zowie-ew",
+        d.vid_pid, receiver=True, kind="mouse", protocol="zowie-ew",
         connection="2.4G 无线", verification="卓威 Setting to Share 协议；U2-EW + 8020 已实机读取",
     )
     try:
@@ -45,7 +46,7 @@ def read_zowie_ew(items, group):
             row.level = row.raw_level = status.level
             row.charging, row.voltage = status.charging, status.voltage
             row.source = "EW 接收器回报的鼠标电量"
-            row.message = "正在充电" if status.charging else "未充电"
+            row.message = {True: "正在充电", False: "未充电", None: "充电状态未知"}[status.charging]
     except (hw.HidError, OSError) as exc:
         row.message = "EW 接收器已连接，暂未取得有效电量"
         row.attempts.append(str(exc))
@@ -80,7 +81,11 @@ def read_generic(interfaces, group):
         row.protocol = "upstream-vendor"
         row.verification = "原项目厂商协议适配；未在本机实测此型号"
         row.connection = "USB / 连接方式未确认"
-        for iface in interfaces:
+        candidates = [d for d in interfaces if vendor_candidate([d])]
+        if len(candidates) > 1:
+            row.attempts.append("多个候选厂商接口，已跳过主动查询")
+            candidates = []
+        for iface in candidates:
             try:
                 result = battery.strategy_vendor_protocol(iface, include_user=False)
             except Exception as exc:
@@ -110,7 +115,7 @@ def read_generic(interfaces, group):
     return row
 
 
-def read_mchose_headset(items, group, notifications=None):
+def read_mchose_headset(items, group, notifications=None, *, automatic=False):
     row = ds.Reading(
         "mchose-headset:" + device_key(group), "MCHOSE V9 Turbo+", "无线游戏耳机",
         "3837:600A", receiver=True, kind="headset", protocol="mchose-headset",
@@ -119,12 +124,16 @@ def read_mchose_headset(items, group, notifications=None):
     )
     row.attempts = ["FF90 / Report 55，仅发送电量查询 65 01；6008 灯光底座不参与读取"]
     row.checked_at = time.time()
+    ticket = notifications.begin(row.key) if notifications else (0, 0)
+    row.subscription = ticket[0]
     try:
-        status = mchose_headset_proto.read_status(items)
-        received = time.time()
-        apply_headset_status(row, status, received)
-        if notifications:
-            notifications.record_reply(row.key, received, status)
+        if ticket[0]:
+            notifications.query(row.key, items, ticket, automatic)
+            row.message = "等待当前连接的电量报告"
+            notifications.merge([row])
+        else:
+            status = mchose_headset_proto.read_status(items)
+            apply_headset_status(row, status, time.time())
     except hw.HidError as exc:
         row.source, row.message = "耳机电量暂不可用", "接收器已连接，暂未取得有效电量"
         row.attempts.append(str(exc))
@@ -143,7 +152,7 @@ def apply_headset_status(row, status, received):
 
 
 def read_mchose(items, group, cache):
-    d = items[0]
+    d = next(d for d in items if mchose_proto.matches([d]))
     receiver = d.pid in (0x1020, 0x100A, 0x100B)
     row = ds.Reading(
         "mchose:" + device_key(group),
@@ -217,11 +226,11 @@ def read_keyboard(items, group, profile):
     return row
 
 
-def read_logitech(items, group):
-    d = items[0]
+def read_logitech(items, group, names=None):
+    d = next(d for d in items if logitech_proto.matches([d]))
     physical = device_key(group)
     receiver = d.pid in logitech_proto.RECEIVERS
-    statuses = logitech_proto.read_status(items)
+    statuses = logitech_proto.read_status(items, names) if names is not None else logitech_proto.read_status(items)
     rows = []
     for status in statuses:
         row = ds.Reading(

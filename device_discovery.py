@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed, Future, TimeoutError, wait
+from copy import copy
+from queue import Queue, Full
 from dataclasses import dataclass
 from typing import Callable
 
@@ -69,6 +71,11 @@ def read_zowie(items, group, session, cfg):
     return [row]
 
 
+def read_ew(items, group, session, cfg):
+    with session.zowie_lock:
+        return [adapters.read_zowie_ew(items, group)]
+
+
 def read_edifier(items, group, session, cfg):
     row = ds.read_headset(items)
     row.key = "edifier:" + device_key(group)
@@ -113,7 +120,7 @@ def read_receiver_protocol(items, group, session, cfg):
         profile.family + ":" + device_key(group),
         hw.pick_device_name(items),
         "无线键盘" if profile.kind == "keyboard" else "无线鼠标",
-        items[0].vid_pid,
+        next(d.vid_pid for d in items if receiver_protocols.detect([d]) == profile),
         receiver=profile.receiver,
         kind=profile.kind,
         protocol=profile.family,
@@ -190,13 +197,12 @@ def read_aula(items, group, session, cfg):
 
 
 ADAPTERS = (
-    Adapter("zowie-ew", zowie_ew.matches,
-            lambda items, group, session, cfg: [adapters.read_zowie_ew(items, group)]),
+    Adapter("zowie-ew", zowie_ew.matches, read_ew),
     Adapter("zowie", _zowie, read_zowie),
     Adapter("edifier", _edifier, read_edifier),
     Adapter(
         "mchose-headset", mchose_headset_proto.matches,
-        lambda items, group, session, cfg: [adapters.read_mchose_headset(items, group, session.notifications)],
+        lambda items, group, session, cfg: [adapters.read_mchose_headset(items, group, session.notifications, automatic=cfg.get("_periodic", False))],
     ),
     Adapter(
         "razer",
@@ -222,7 +228,8 @@ ADAPTERS = (
     Adapter(
         "logitech",
         logitech_proto.matches,
-        lambda items, group, session, cfg: adapters.read_logitech(items, group),
+        lambda items, group, session, cfg: adapters.read_logitech(
+            items, group, session.slot_names.setdefault(group, {})),
     ),
     Adapter("receiver-protocol", receiver_protocols.detect, read_receiver_protocol),
     Adapter("darkrim", _darkrim, read_darkrim),
@@ -235,32 +242,88 @@ def select_adapter(items):
 
 
 def is_candidate(items):
-    if not items:
-        return False
+    return bool(items and not _virtual(items) and (select_adapter(items) or _generic_candidate(items)))
+
+
+def _virtual(items):
+    return any("virtual" in getattr(d, "product", "").lower() for d in items)
+
+
+def _generic_candidate(items):
     name = " ".join(getattr(d, "product", "") for d in items).lower()
-    if "virtual" in name:
-        return False
-    return bool(
-        select_adapter(items)
-        or vendor_candidate(items)
-        or any(
-            word in name
-            for word in (
-                "wireless",
-                "receiver",
-                "dongle",
-                "2.4g",
-                "无线",
-                "接收器",
-                "mchose",
-                "迈从",
-                "dareu",
-                "达尔优",
-                "royal kludge",
-            )
-        )
-        or has_battery_field(items)
-    )
+    if vendor_candidate(items) or any(w in name for w in (
+        "wireless", "receiver", "dongle", "2.4g", "无线", "接收器",
+        "mchose", "迈从", "dareu", "达尔优", "royal kludge",
+    )):
+        return True
+    # Descriptors live only for the resident cache generation. Never retain
+    # a transient open failure as an authoritative negative capability.
+    return has_battery_field(items)
+
+
+def _failure(group, items, adapter, exc):
+    name = adapter.name if adapter else "hid"
+    d = next((d for d in items if adapter and adapter.matches([d])), items[0])
+    kind, category = kind_of(items)
+    receiver = name in ("zowie", "zowie-ew", "mchose-headset", "darkrim", "aula")
+    if name == "logitech":
+        receiver = d.pid in logitech_proto.RECEIVERS
+    elif name == "edifier":
+        receiver = d.pid == 0xA00B
+    elif name == "razer":
+        receiver = razer_proto.MODELS[d.pid].receiver
+    elif name == "mchose":
+        receiver = d.pid in (0x1020, 0x100A, 0x100B)
+    elif name in ("keyboard", "receiver-protocol"):
+        profile = adapter.matches(items)
+        receiver = profile.receiver
+        if name == "receiver-protocol":
+            name = profile.family
+            kind = profile.kind
+        else:
+            kind = "keyboard"
+    if name in ("edifier", "darkrim", "mchose-headset"):
+        kind = "headset"
+    if name in ("zowie", "zowie-ew", "mchose"):
+        kind = "mouse"
+    ident = device_key(group)
+    return ds.Reading(name + ":" + ident, hw.pick_device_name(items), category,
+                      d.vid_pid, protocol=name, kind=kind, receiver=receiver,
+                      receiver_key=ident if receiver else "", checked_at=time.time(),
+                      message="读取失败", connection="2.4G 无线" if receiver else "连接方式未确认",
+                      attempts=[str(exc)])
+
+
+class ResidentWorkers:
+    """Bound concurrency and never submit a second job for a blocked receiver."""
+    def __init__(self, count):
+        self.queue = Queue(maxsize=64)
+        self.pending = {}
+        for i in range(count):
+            threading.Thread(target=self.run, name=f"PULSE HID {i}", daemon=True).start()
+
+    def run(self):
+        while True:
+            future, fn, args = self.queue.get()
+            if future.set_running_or_notify_cancel():
+                try:
+                    future.set_result(fn(*args))
+                except Exception as exc:
+                    future.set_exception(exc)
+            self.queue.task_done()
+            del future, fn, args
+
+    def submit(self, group, fn, *args):
+        old = self.pending.get(group)
+        if old is not None and not old.done():
+            return None
+        future = self.pending[group] = Future()
+        try:
+            self.queue.put_nowait((future, fn, args))
+        except Full:
+            del self.pending[group]
+            return None
+        return future
 
 
 class PollSession:
@@ -276,14 +339,23 @@ class PollSession:
         self.zowie_lock = threading.Lock()
         self.zowie_states = {}
         self.mchose_last = {}
+        self.slot_names = {}
         self.zowie_count = 0
         self.headset_groups = {}
         self.notifications = None
+        self.descriptors = {}
+        self.cache_until = 0
+        self.inventory = None
+        self.pool = None
 
     def clear(self):
         with self.lock:
+            self.descriptors.clear()
+            self.cache_until = 0
+            self.inventory = None
             self.zowie_states.clear()
             self.mchose_last.clear()
+            self.slot_names.clear()
             self.headset_groups.clear()
             if self.notifications:
                 self.notifications.sync({})
@@ -295,17 +367,29 @@ class PollSession:
         protocol call still opens fresh handles and validates the interface.
         """
         with self.lock:
-            cfg = tc.load_config()
-            return [row for group, items in self.headset_groups.items()
-                    if "mchose-headset:" + device_key(group) in keys
-                    for row in self._read_group(group, items, cfg)]
+            groups = [(group, items) for group, items in self.headset_groups.items()
+                      if "mchose-headset:" + device_key(group) in keys]
+            if not groups:
+                return []
+            cfg = {"_periodic": True}
+            if self.pool:
+                return [row for batch in self._parallel(groups, cfg, None) for row in batch]
+            return [row for group, items in groups for row in self._read_group(group, items, cfg)]
 
     def _read_group(self, group, items, cfg):
         adapter = None
         try:
-            if not is_candidate(items):
+            if _virtual(items):
                 return []
             adapter = select_adapter(items)
+            if adapter and len({(d.vid, d.pid) for d in items}) > 1:
+                # A Windows container can host unrelated USB functions.
+                matches = [d for d in items if adapter.matches([d])]
+                if matches:
+                    primary = min(matches, key=lambda d: (d.vid, d.pid))
+                    items = [d for d in items if (d.vid, d.pid) == (primary.vid, primary.pid)]
+            if not adapter and not _generic_candidate(items):
+                return []
             rows = (
                 adapter.read(items, group, self, cfg)
                 if adapter
@@ -315,7 +399,7 @@ class PollSession:
             # Zowie never borrows a generic percentage or another LED policy.
             if (
                 adapter
-                and adapter.name not in ("zowie", "zowie-ew", "logitech", "mchose-headset")
+                and adapter.name not in ("edifier", "zowie", "zowie-ew", "logitech", "mchose-headset")
                 and all(r.stale or not r.available for r in rows)
             ):
                 sample = standard_status(items)
@@ -326,29 +410,77 @@ class PollSession:
                         "已读取标准 HID 电量",
                     )
                     rows[0].attempts.append(sample.detail)
-                    rows[0].stale, rows[0].sampled_at = False, 0
+                    rows[0].stale, rows[0].sampled_at = False, time.time()
                     rows[0].online, rows[0].charging = None, None
+                    if adapter.name == "mchose":
+                        self.mchose_last[group] = copy(rows[0])
         except Exception as exc:
-            rows = [
-                ds.Reading(
-                    (adapter.name if adapter else "hid") + ":" + device_key(group),
-                    hw.pick_device_name(items),
-                    "外设",
-                    items[0].vid_pid,
-                    protocol=adapter.name if adapter else "",
-                    message="读取失败",
-                    connection="USB / 连接方式未确认",
-                    attempts=[str(exc)],
-                )
-            ]
+            self.slot_names.pop(group, None)
+            try:
+                rows = [_failure(group, items, adapter, exc)]
+            except Exception:
+                rows = [_failure(group, items, None, exc)]
         now = time.time()
         for row in rows:
             row.checked_at = row.checked_at or now
+            if row.available and not row.stale and not row.sampled_at and row.protocol != "zowie":
+                row.sampled_at = now
             row.receiver_key = device_key(group) if row.receiver else ""
             row.interfaces = row.interfaces or [ds.interface_info(d) for d in items]
         return rows
 
-    def read(self, interfaces):
+    def _parallel(self, groups, cfg, progress):
+        if self.pool is None:
+            self.pool = ResidentWorkers(self.workers)
+        self.pool.pending = {g: f for g, f in self.pool.pending.items() if not f.done()}
+        jobs, batches, preview = {}, [], []
+        # Isolate mutable state so that a timed-out driver cannot publish late.
+        for group, items in groups:
+            ctx = copy(self)
+            ctx.zowie_states = {group: copy(self.zowie_states.get(group, ds.ZowieState()))}
+            ctx.mchose_last = {group: self.mchose_last[group]} if group in self.mchose_last else {}
+            ctx.slot_names = {group: self.slot_names.get(group, {}).copy()}
+            future = self.pool.submit(group, ctx._read_group, group, items, cfg)
+            if future is None:
+                if select_adapter(items):
+                    batches.append([_failure(group, items, select_adapter(items), "上次读取尚未返回")])
+            else:
+                jobs[future] = (group, items, ctx)
+        # Six-slot HID++ receivers have independent 2 s and 0.8 s budgets.
+        timeout = 20 if any(logitech_proto.matches(items) for _, items in groups) else 10
+        if progress and len(jobs) > 1:
+            # Most scans finish within this window. Publish only the final
+            # result in that case, avoiding several full canvas/tray updates.
+            _, pending = wait(jobs, timeout=.25)
+            if not pending:
+                progress = None
+        try:
+            for future in as_completed(tuple(jobs), timeout=timeout):
+                group, items, ctx = jobs.pop(future)
+                batch = future.result()
+                if _zowie(items):
+                    self.zowie_states[group] = ctx.zowie_states[group]
+                self.mchose_last.update(ctx.mchose_last)
+                if group in ctx.slot_names and ctx.slot_names[group]:
+                    self.slot_names[group] = ctx.slot_names[group]
+                else:
+                    self.slot_names.pop(group, None)
+                batches.append(batch)
+                if progress and batch and jobs:
+                    preview.extend(copy(row) for row in batch)
+                    progress(list(preview))
+        except TimeoutError:
+            pass
+        for future, (group, items, _) in jobs.items():
+            future.cancel()
+            self.zowie_states.pop(group, None)
+            self.slot_names.pop(group, None)
+            adapter = select_adapter(items)
+            if adapter or vendor_candidate(items):
+                batches.append([_failure(group, items, adapter, "设备读取超时")])
+        return batches
+
+    def read(self, interfaces, *, config=None, progress=None):
         with self.lock:
             groups = physical_groups(interfaces)
             self.headset_groups = {group: items for group, items in groups
@@ -356,12 +488,14 @@ class PollSession:
             if self.notifications:
                 self.notifications.sync(self.headset_groups)
             active = {group for group, _ in groups}
-            for cache in (self.zowie_states, self.mchose_last):
+            for cache in (self.zowie_states, self.mchose_last, self.slot_names):
                 for group in set(cache) - active:
                     del cache[group]
             self.zowie_count = sum(_zowie(items) for _, items in groups)
-            cfg = tc.load_config()
-            if len(groups) < 2 or self.workers == 1:
+            cfg = config if config is not None else tc.load_config()
+            if progress and groups:
+                batches = self._parallel(groups, cfg, progress)
+            elif len(groups) < 2 or self.workers == 1:
                 batches = [
                     self._read_group(group, items, cfg) for group, items in groups
                 ]

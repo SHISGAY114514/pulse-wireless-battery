@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 import hid_win as hw
+from hid_transport import serialized
 
 VID, PID = 0x35BB, 0xA00B
 STATUS_QUERY = bytes.fromhex("D0 35 BB 01 00").ljust(64, b"\0")
@@ -37,22 +38,22 @@ def parse_status(report: bytes) -> Optional[HeadsetStatus]:
     return HeadsetStatus(report[6] if online else None, online,
                          report[7] == 1, ".".join(map(str, report[8:11])), report)
 
+def matches(d):
+    suffix = {PID: "mi_03&col03", 0xA211: "mi_03&col02"}.get(d.pid)
+    return (d.vid == VID and suffix and suffix in d.path.lower()
+            and d.usage_page == 0xFF02 and d.input_len == d.output_len == 64)
+
+
 def find_interface(interfaces=None):
     interfaces = hw.enumerate_hid() if interfaces is None else interfaces
-    for pid, collection in [(PID, "mi_03&col03"), (0xA211, "mi_03&col02")]:
-        iface = next((d for d in interfaces if (d.vid, d.pid) == (VID, pid)
-                      and collection in d.path.lower()
-                      and d.usage_page == 0xFF02 and d.input_len == 64
-                      and d.output_len == 64), None)
-        if iface:
-            return iface
-    return None
+    return next((d for pid in (PID, 0xA211) for d in interfaces if d.pid == pid and matches(d)), None)
+
 
 def read_status(iface=None, timeout: float = 0.8) -> HeadsetStatus:
     iface = iface or find_interface()
-    if iface is None:
+    if iface is None or not matches(iface):
         raise hw.HidError("未找到 G5 MAX 无线接收器")
-    with hw.HidDevice(iface.path, write=True) as dev:
+    with serialized([iface]), hw.HidDevice(iface.path, write=True) as dev:
         dev.drain()  # Opens the independent overlapped reader before writing.
         query = STATUS_QUERY if iface.pid == PID else bytes([0xE0]) + STATUS_QUERY[1:]
         dev.write_output(query, use_hidd=False)

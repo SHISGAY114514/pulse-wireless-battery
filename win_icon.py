@@ -10,10 +10,9 @@ from __future__ import annotations
 import ctypes
 import os
 import struct
-import tempfile
+from collections import OrderedDict
 from ctypes import wintypes
 from functools import lru_cache
-from typing import Optional
 
 try:
     from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -313,15 +312,10 @@ def build_ico(pngs: list[tuple[int, bytes]]) -> bytes:
 
 
 # ---------------- HICON 缓存 ----------------
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 user32 = ctypes.WinDLL("user32", use_last_error=True)
-
-IMAGE_ICON = 1
-LR_LOADFROMFILE = 0x0010
-
-user32.LoadImageW.restype = ctypes.c_void_p
-user32.LoadImageW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, wintypes.UINT,
-                              ctypes.c_int, ctypes.c_int, wintypes.UINT]
+user32.CreateIconFromResourceEx.restype = wintypes.HICON
+user32.CreateIconFromResourceEx.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.BOOL,
+                                           wintypes.DWORD, ctypes.c_int, ctypes.c_int, wintypes.UINT]
 user32.DestroyIcon.restype = wintypes.BOOL
 user32.DestroyIcon.argtypes = [ctypes.c_void_p]
 user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
@@ -332,15 +326,8 @@ if hasattr(user32, "GetDpiForWindow"):
     user32.GetDpiForWindow.restype = wintypes.UINT
 
 SIZES = (16, 20, 24, 32)
-_icon_cache: dict[tuple, int] = {}
-_tmp_dir: Optional[str] = None
-
-
-def _ensure_tmp() -> str:
-    global _tmp_dir
-    if _tmp_dir is None:
-        _tmp_dir = tempfile.mkdtemp(prefix="pulse-icons-")
-    return _tmp_dir
+_icon_cache = OrderedDict()
+ICON_LIMIT = 64
 
 
 def _tray_icon_size() -> int:
@@ -363,40 +350,26 @@ def make_hicon(text: str, color: tuple[int, int, int],
     size = _tray_icon_size()
     key = (text, color, style, size)
     if key in _icon_cache:
+        _icon_cache.move_to_end(key)
         return _icon_cache[key]
-    ico = build_ico([(size, render_rgba(text, size, color, style))])
-    path = os.path.join(_ensure_tmp(), f"ico_{text}_{color[0]:02x}{color[1]:02x}"
-                                       f"{color[2]:02x}_{style}_{size}.ico")
-    try:
-        with open(path, "wb") as f:
-            f.write(ico)
-    except OSError:
+    # One ICO directory header (6) + one directory entry (16). Windows
+    # accepts the DIB resource directly. No temporary file or filesystem I/O.
+    resource = build_ico([(size, render_rgba(text, size, color, style))])[22:]
+    icon = user32.CreateIconFromResourceEx(resource, len(resource), True,
+                                           0x00030000, size, size, 0)
+    if not icon:
         return 0
-    h = user32.LoadImageW(None, path, IMAGE_ICON, size, size, LR_LOADFROMFILE)
-    hicon = int(h) if h else 0
-    _icon_cache[key] = hicon
-    return hicon
+    _icon_cache[key] = icon
+    if len(_icon_cache) > ICON_LIMIT:
+        _, old = _icon_cache.popitem(last=False)
+        user32.DestroyIcon(old)
+    return icon
 
 
-def destroy_all() -> None:
-    for h in _icon_cache.values():
-        if h:
-            try:
-                user32.DestroyIcon(ctypes.c_void_p(h))
-            except Exception:
-                pass
+def destroy_all():
+    for icon in _icon_cache.values():
+        user32.DestroyIcon(icon)
     _icon_cache.clear()
-
-
-def cleanup_files() -> None:
-    """清掉临时目录里的 ico 文件。"""
-    global _tmp_dir
-    if _tmp_dir and os.path.isdir(_tmp_dir):
-        for name in os.listdir(_tmp_dir):
-            try:
-                os.remove(os.path.join(_tmp_dir, name))
-            except OSError:
-                pass
 
 
 if __name__ == "__main__":

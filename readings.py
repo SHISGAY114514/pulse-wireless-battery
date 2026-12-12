@@ -33,6 +33,8 @@ class Reading:
     receiver_key: str = ""
     stale: bool = False
     sampled_at: float = 0.0
+    report_order: int = field(default=0, repr=False)
+    subscription: int = field(default=0, repr=False)
 
     @property
     def available(self):
@@ -53,7 +55,9 @@ class Reading:
         return "--"
 
     def to_dict(self):
-        return asdict(self)
+        return asdict(self, dict_factory=lambda pairs: {
+            k: v for k, v in pairs if k not in ("report_order", "subscription")
+        })
 
 
 def receiver_count(rows):

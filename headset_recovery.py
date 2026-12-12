@@ -26,16 +26,19 @@ class HeadsetRecovery:
                 continue
             previous = self.pending.get(row.key)
             failures = min(3, previous.failures + 1) if previous else 1
-            self.pending[row.key] = Retry(failures, now + (5 if failures < 3 else 15))
+            # Passive reports still arrive immediately. Bound active probes
+            # when the headset is off, even with a long full-scan interval.
+            self.pending[row.key] = Retry(failures, now + (10, 30, 60)[failures-1])
 
     def due_keys(self, now):
         return {key for key, retry in self.pending.items() if retry.due <= now}
 
     def next_due(self, normal_due):
-        return min([normal_due] + [retry.due for retry in self.pending.values()])
+        earliest = min((retry.due for retry in self.pending.values()), default=normal_due)
+        return normal_due if earliest + 5 >= normal_due else earliest
 
     def defer(self, keys, now):
         # Unexpected worker failures must not create a zero-delay retry loop.
         for key in keys:
             if key in self.pending:
-                self.pending[key] = Retry(3, now + 15)
+                self.pending[key] = Retry(3, now + 60)

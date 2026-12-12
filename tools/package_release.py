@@ -2,8 +2,38 @@
 
 import hashlib
 from pathlib import Path
+import posixpath
+import re
+import runpy
 import shutil
+from tempfile import TemporaryDirectory
 import zipfile
+
+
+def validate_archive(path, files):
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        if len(names) != len(files) or set(names) != set(files) or archive.testzip():
+            raise ValueError("Portable ZIP contents or CRC invalid")
+        for name, data in files.items():
+            if archive.read(name) != data:
+                raise ValueError(f"Mismatch in {name}")
+
+
+def portable_markdown(name, data, names, tag):
+    def rewrite(match):
+        dest = match.group(1)
+        if ":" in dest or dest.startswith("#"):
+            return match.group()
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(name), dest.split("#")[0]))
+        if target in names:
+            return match.group()
+        if target == "docs/PROMPT.md":
+            target = "PROMPT.md"
+        if target.startswith("../") or not (Path(__file__).resolve().parents[1] / target).is_file():
+            raise ValueError(f"Broken reference {name} -> {dest}")
+        return f"](https://github.com/SHISGAY114514/pulse-wireless-battery/blob/{tag}/{target})"
+    return re.sub(r"\]\(([^\s)]+)\)", rewrite, data.decode("utf-8")).encode("utf-8")
 
 
 def main():
@@ -12,10 +42,11 @@ def main():
     release.mkdir(exist_ok=True)
     exe = repo / "dist" / "PULSE.exe"
     files = {"PULSE.exe": exe}
-    for name in ("README.md", "LICENSE", "NOTICE.md", "CHANGELOG.md"):
+    for name in ("README.md", "LICENSE", "NOTICE.md", "CHANGELOG.md", "CONTRIBUTING.md"):
         files[name] = repo / name
     for name in (
         "ARCHITECTURE.md",
+        "OPTIMIZATION.md",
         "UI_DESIGN.md",
         "DEVICE_ARTWORK.md",
         "THIRD_PARTY_LICENSES.txt",
@@ -33,20 +64,26 @@ def main():
         "rk98-evidence.json",
     ):
         files["docs/" + name] = repo / "docs" / name
-    archive = release / "PULSE-portable.zip"
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as package:
-        for name, path in files.items():
-            package.write(path, name)
-    with zipfile.ZipFile(archive) as package:
-        assert package.testzip() is None
-        assert set(package.namelist()) == set(files)
-        assert package.read("PULSE.exe") == exe.read_bytes()
-    shutil.copy2(exe, release / "PULSE.exe")
-    checksums = "".join(
-        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
-        for path in (release / "PULSE.exe", archive)
-    )
-    (release / "SHA256SUMS.txt").write_text(checksums, encoding="utf-8")
+    tag = "v" + runpy.run_path(str(repo / "version.py"))["VERSION"]
+    data = {name: path.read_bytes() for name, path in files.items()}
+    for name, blob in data.items():
+        if name.endswith(".md"):
+            data[name] = portable_markdown(name, blob, data, tag)
+    with TemporaryDirectory(dir=release) as temp:
+        pending = Path(temp)
+        archive = pending / "PULSE-portable.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as package:
+            for name, blob in data.items():
+                package.writestr(name, blob)
+        validate_archive(archive, data)
+        shutil.copy2(exe, pending / "PULSE.exe")
+        checksums = "".join(
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+            for path in (pending / "PULSE.exe", archive)
+        )
+        (pending / "SHA256SUMS.txt").write_text(checksums, encoding="utf-8")
+        for output in ("PULSE.exe", "PULSE-portable.zip", "SHA256SUMS.txt"):
+            (pending / output).replace(release / output)
     print(checksums)
 
 

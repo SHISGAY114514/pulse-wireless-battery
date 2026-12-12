@@ -108,6 +108,23 @@ def _release(this: ctypes.c_void_p) -> None:
 # --------------------------------------------------------------------------
 # 快捷方式
 # --------------------------------------------------------------------------
+def _com_call(fn):
+    from functools import wraps
+
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        hr = ole32.CoInitialize(None)
+        if hr < 0 and hr != -2147417850:  # RPC_E_CHANGED_MODE: already initialized
+            return {} if fn.__name__ == "read_shortcut" else False
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            if hr >= 0:
+                ole32.CoUninitialize()
+    return wrapped
+
+
+@_com_call
 def create_shortcut(lnk_path: str, target: str, arguments: str = "",
                     workdir: str = "", description: str = "",
                     icon: str = "") -> bool:
@@ -115,7 +132,6 @@ def create_shortcut(lnk_path: str, target: str, arguments: str = "",
     lnk_path = os.path.abspath(lnk_path)
     os.makedirs(os.path.dirname(lnk_path), exist_ok=True)
 
-    ole32.CoInitialize(None)
     punk = ctypes.c_void_p()
     hr = ole32.CoCreateInstance(byref(CLSID_SHELLLINK), None,
                                 CLSCTX_INPROC_SERVER, byref(IID_ISHELLLINKW),
@@ -124,16 +140,11 @@ def create_shortcut(lnk_path: str, target: str, arguments: str = "",
         return False
     try:
         v = _vtbl(punk)
-        _call(v, 20, [wintypes.LPCWSTR], punk, target)              # SetPath
-        if arguments:
-            _call(v, 11, [wintypes.LPCWSTR], punk, arguments)       # SetArguments
-        if workdir:
-            _call(v, 9, [wintypes.LPCWSTR], punk, workdir)          # SetWorkingDirectory
-        if description:
-            _call(v, 7, [wintypes.LPCWSTR], punk, description)      # SetDescription
-        if icon:
-            _call(v, 17, [wintypes.LPCWSTR, ctypes.c_int], punk,
-                  icon, 0)                                          # SetIconLocation
+        for index, value in ((20, target), (11, arguments), (9, workdir), (7, description)):
+            if value and _call(v, index, [wintypes.LPCWSTR], punk, value) < 0:
+                return False
+        if icon and _call(v, 17, [wintypes.LPCWSTR, ctypes.c_int], punk, icon, 0) < 0:
+            return False
 
         pf = ctypes.c_void_p()
         hr = _call(v, 0, [POINTER(GUID), POINTER(ctypes.c_void_p)], punk,
@@ -152,16 +163,19 @@ def create_shortcut(lnk_path: str, target: str, arguments: str = "",
         _release(punk)
 
     got = read_shortcut(lnk_path)
-    return bool(got and os.path.normcase(os.path.abspath(got.get("target", "")))
-                == os.path.normcase(os.path.abspath(target)))
+    def same(a, b):
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+    return bool(got and same(got.get("target", ""), target)
+                and got.get("arguments", "") == arguments
+                and (not workdir or same(got.get("workdir", ""), workdir)))
 
 
+@_com_call
 def read_shortcut(lnk_path: str) -> dict:
     """读回 .lnk 的内容（用于校验），失败返回 {}。"""
     lnk_path = os.path.abspath(lnk_path)
     if not os.path.exists(lnk_path):
         return {}
-    ole32.CoInitialize(None)
     punk = ctypes.c_void_p()
     hr = ole32.CoCreateInstance(byref(CLSID_SHELLLINK), None,
                                 CLSCTX_INPROC_SERVER, byref(IID_ISHELLLINKW),

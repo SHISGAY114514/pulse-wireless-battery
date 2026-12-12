@@ -90,6 +90,11 @@ def _read_mouse(interfaces, model, state):
         state.context = context
     if not matches:
         state.band = ""
+        detected = [d for d in interfaces if d.vid == 0x04A5]
+        if detected:
+            row.name, row.model = "ZOWIE 接收器", ""
+            row.usb_id = " / ".join(sorted({f"{d.vid:04X}:{d.pid:04X}" for d in detected}))
+            row.verification = "此接收器和配置型号不匹配，请重新选择"
         row.message = "未检测到所选型号的接收器" if profile else "未检测到卓威接收器"
         return row
     row.attempts = [row.verification]
@@ -187,13 +192,15 @@ def read_headset(interfaces):
     if not matches:
         row.message = "未检测到耳机接收器"
         return row
+    row.usb_id = "35BB:A00B" if row.receiver else "35BB:A211"
+    row.connection = "2.4G 无线" if row.receiver else "USB 有线"
+    row.message = "未找到匹配的耳机电量接口"
     if standard_read(row, matches):
         return row
     row.attempts = ["原项目标准 HID / 厂商策略：无匹配电量协议"]
     # Query receiver first, then an explicitly connected USB headset as a labelled fallback.
-    candidates = []
-    for pid, col in [(0xA00B, "mi_03&col03"), (0xA211, "mi_03&col02")]:
-        candidates += [d for d in matches if d.pid == pid and col in d.path.lower()]
+    candidates = [d for pid in (0xA00B, 0xA211) for d in matches
+                  if d.pid == pid and edifier_proto.matches(d)]
     for iface in candidates:
         wireless = iface.pid == 0xA00B
         mode = "2.4G 接收器" if wireless else "USB 有线"
@@ -205,7 +212,7 @@ def read_headset(interfaces):
             )
             if not status.online:
                 row.online = False
-                row.message = "接收器已连接，请开启耳机并切到 2.4G"
+                row.message = "接收器已连接，请开启耳机并切到 2.4G" if wireless else "USB 耳机未在线"
                 continue
             row.online, row.level = True, status.level
             row.charging, row.firmware = status.charging, status.firmware
@@ -227,12 +234,28 @@ def retry_headsets(keys):
     return default_session.retry_headsets(keys)
 
 
-def read_all():
+def read_all(*, progress=None, config=None, invalidate=False, reuse=False):
+    from device_discovery import default_session
     try:
-        interfaces = hw.enumerate_hid()
+        if progress is None:
+            interfaces = hw.enumerate_hid()
+        else:
+            # Reuse only a complete inventory, and only with working HID
+            # notifications. A manual refresh always verifies the path list.
+            now = time.monotonic()
+            if invalidate:
+                default_session.clear()
+            if now >= default_session.cache_until:
+                default_session.descriptors.clear()
+                default_session.cache_until = now + 180
+                default_session.inventory = None
+            if reuse and default_session.inventory is not None:
+                interfaces = default_session.inventory
+            else:
+                interfaces = hw.enumerate_hid(default_session.descriptors)
+                complete = all(not d.error and d.usage_page for d in interfaces)
+                default_session.inventory = interfaces if complete else None
     except Exception as exc:
-        from device_discovery import default_session
-
         default_session.clear()
         row = Reading(
             "scan-error",
@@ -246,4 +269,4 @@ def read_all():
         return [row]
     from device_discovery import read_devices
 
-    return read_devices(interfaces)
+    return read_devices(interfaces, config=config, progress=progress)

@@ -26,10 +26,54 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements-build.txt
       - run: python -m PyInstaller --noconfirm PULSE.spec
-      - run: python tools/package_release.py
+      - name: Verify executable and package with assertions disabled
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path dist/PULSE.exe).Path
+          $version = (Get-Item $exe).VersionInfo.FileVersion
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and "v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "Tag and executable version disagree"
+          }
+          $status = Join-Path $env:RUNNER_TEMP 'pulse-status.json'
+          $proc = Start-Process -FilePath $exe -ArgumentList '--status-file', ('"{0}"' -f $status) -WindowStyle Hidden -PassThru
+          if (-not $proc.WaitForExit(30000) -or $proc.ExitCode -ne 0) { throw "Packaged status failed" }
+          $state = Get-Content -Raw -LiteralPath $status | ConvertFrom-Json
+          if ($null -eq $state.scan_id -or $null -eq $state.tray_ready) { throw "Missing status fields" }
+          python -O tools/package_release.py
+          if ($LASTEXITCODE -ne 0) { throw "Packaging failed" }
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash release/PULSE.exe).Hash) { throw "EXE mismatch" }
       - uses: actions/upload-artifact@v4
         with:
           name: PULSE-Windows-x64
+          if-no-files-found: error
           path: |
+            release/PULSE.exe
             release/PULSE-portable.zip
             release/SHA256SUMS.txt
+  release:
+    if: github.event_name == 'push' && github.repository == 'SHISGAY114514/pulse-wireless-battery' && startsWith(github.ref, 'refs/tags/v')
+    needs: portable
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: PULSE-Windows-x64
+          path: release
+      - name: Verify checksums and publish the validated tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum --check SHA256SUMS.txt)
+          awk -v tag="$GITHUB_REF_NAME" '$1 == "##" { if (found) exit; found = ($2 == tag); next } found' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag -R "$GITHUB_REPOSITORY" \
+            --title "PULSE $GITHUB_REF_NAME" --notes-file notes.md \
+            release/PULSE.exe release/PULSE-portable.zip release/SHA256SUMS.txt
