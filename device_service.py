@@ -195,9 +195,7 @@ def read_headset(interfaces):
     row.usb_id = "35BB:A00B" if row.receiver else "35BB:A211"
     row.connection = "2.4G 无线" if row.receiver else "USB 有线"
     row.message = "未找到匹配的耳机电量接口"
-    if standard_read(row, matches):
-        return row
-    row.attempts = ["原项目标准 HID / 厂商策略：无匹配电量协议"]
+    # Standard capacity alone would hide the G5's explicit charge flag.
     # Query receiver first, then an explicitly connected USB headset as a labelled fallback.
     candidates = [d for pid in (0xA00B, 0xA211) for d in matches
                   if d.pid == pid and edifier_proto.matches(d)]
@@ -224,6 +222,8 @@ def read_headset(interfaces):
         except Exception as exc:
             row.attempts.append(f"{mode}：{exc}")
             row.message = "暂时无法读取，请重试或检查耳机模式"
+    if row.online is not False and standard_read(row, matches):
+        return row
     row.source = "设备未返回在线电量"
     return row
 

@@ -1,9 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Native tray icons. Mice use free-standing numerals, headsets a filled capsule.
-
-The desktop build uses antialiased type. The standalone tray can also render
-compact bitmap glyphs when Pillow is unavailable.
-"""
+"""DPI-aware tray icon resources with a small standalone bitmap fallback."""
 
 from __future__ import annotations
 
@@ -12,12 +8,7 @@ import os
 import struct
 from collections import OrderedDict
 from ctypes import wintypes
-from functools import lru_cache
-
-try:
-    from PIL import Image, ImageDraw, ImageFilter, ImageFont
-except ImportError:
-    Image = None
+import tray_art
 
 # ---- 3x5 点阵数字（每行 3 位，"1" 点亮）----
 DIGITS = {
@@ -42,16 +33,16 @@ DIGITS = {
 GLYPH_W, GLYPH_H = 3, 5
 
 STYLE_NUMBER = "number"
+STYLE_MOUSE = "mouse"
 STYLE_BADGE = "badge"
 STYLE_HEADSET = "headset"
 STYLE_KEYBOARD = "keyboard"
-STYLES = (STYLE_NUMBER, STYLE_BADGE, STYLE_HEADSET, STYLE_KEYBOARD)
+STYLES = (STYLE_NUMBER, STYLE_MOUSE, STYLE_BADGE, STYLE_HEADSET, STYLE_KEYBOARD)
 
 PLATE_COLOR = (28, 30, 34, 235)
 RIM_COLOR = (150, 156, 166, 255)
 CREST_COLOR = (232, 235, 240, 255)
 OUTLINE_COLOR = (16, 17, 19, 190)
-CAPSULE_INK = (16, 29, 33, 255)
 
 
 # ---------------- 基础像素操作 ----------------
@@ -114,48 +105,6 @@ def _draw_badge(px: bytearray, size: int, plate_color) -> None:
     _add_rim(px, size, RIM_COLOR)
 
 
-@lru_cache(maxsize=1)
-def _tray_font():
-    try:
-        return ImageFont.truetype("segoeuib.ttf", 128)
-    except OSError:
-        return ImageFont.load_default(size=128)
-
-
-def _numeric_icon(text, size, color, headset):
-    side = size * 4
-    canvas = Image.new("RGBA", (side, side))
-    if headset:
-        inset = round(side / 8)
-        ImageDraw.Draw(canvas).rounded_rectangle(
-            (0, inset, side - 1, side - 1 - inset), radius=side // 4, fill=color)
-
-    font = _tray_font()
-    # Bearings and advance widths include blank space, especially around "1".
-    # Fit the painted pixels and use the same cap height for every reading.
-    text = "–" if text in ("-", "--") else text
-    mask = font.getmask(text, mode="L")
-    bounds = mask.getbbox()
-    if bounds:
-        ink = Image.frombytes("L", mask.size, bytes(mask)).crop(bounds)
-        _, top, _, bottom = font.getbbox("0")
-        # Quantize the top and bottom margins together on the final pixel grid.
-        cap_height = 4 * (size - 2 * round(size * (0.24 if headset else 0.14)))
-        scale = cap_height / (bottom - top) if text == "–" else cap_height / ink.height
-        max_width = 4 * (size - 2 * max(1, round(size * 0.065)))
-        width = max(1, min(max_width, round(ink.width * scale)))
-        height = max(1, round(ink.height * scale))
-        ink = ink.resize((width, height), Image.Resampling.LANCZOS)
-        mask = Image.new("L", canvas.size)
-        mask.paste(ink, ((side - width) // 2, (side - height) // 2))
-        if not headset:
-            radius = max(1, round(side * 0.047))
-            outline = mask.filter(ImageFilter.MaxFilter(2 * radius + 1))
-            canvas.paste(OUTLINE_COLOR, mask=outline)
-        canvas.paste(CAPSULE_INK if headset else (*color, 255), mask=mask)
-    return canvas.resize((size, size), Image.Resampling.BOX).tobytes()
-
-
 def _draw_keyboard_crest(px: bytearray, size: int) -> int:
     """画键盘轮廓，返回数字区域的起始 y。"""
     c = CREST_COLOR
@@ -193,7 +142,7 @@ def _fit_scale(text: str, max_w: int, max_h: int) -> int:
 
 def render_rgba(text: str, size: int, color: tuple[int, int, int],
                 style: str = STYLE_NUMBER,
-                plate_color=PLATE_COLOR) -> bytes:
+                plate_color=PLATE_COLOR, *, charging=False) -> bytes:
     """把文字渲染成 size×size 的 RGBA 像素（返回 size*size*4 字节，行优先）。"""
     if style is True:
         style = STYLE_BADGE
@@ -203,49 +152,39 @@ def render_rgba(text: str, size: int, color: tuple[int, int, int],
         style = STYLE_NUMBER
 
     text = text.replace("—", "-")
-    if Image is not None and style in (STYLE_NUMBER, STYLE_HEADSET):
-        return _numeric_icon(text, size, color, style == STYLE_HEADSET)
-    n = len(text)
-    gap = 1
+    # No devices yet: the temporary dash needs neither a font nor Pillow.
+    if style in tray_art.DEVICES or (style == STYLE_NUMBER and text != "--"):
+        try:
+            return tray_art.render(text, size, color, style, charging)
+        except ImportError:
+            pass  # Optional Pillow dependency for standalone diagnostics.
 
     px = bytearray(size * size * 4)
-
-    if style in (STYLE_BADGE, STYLE_HEADSET, STYLE_KEYBOARD):
-        if style == STYLE_HEADSET:
-            top = max(1, size // 8)
-            _fill_round_rect(px, size, 0, top, size - 1, size - 1 - top,
-                             size // 4, (*color, 255))
-            color = CAPSULE_INK[:3]
+    top, margin = 0, 0
+    if style in (STYLE_BADGE, STYLE_KEYBOARD):
+        _draw_badge(px, size, plate_color)
+        margin = 1
+        top = _draw_keyboard_crest(px, size) if style == STYLE_KEYBOARD else 1
+    elif style in tray_art.DEVICES:
+        top = tray_art.header_height(size)
+        center = (size - (5 if charging else 0)) // 2
+        if style == STYLE_MOUSE:
+            _fill_round_rect(px, size, center-3, 0, center+3, top-2, 2, tray_art.MOUSE)
+            _fill_rect(px, size, center, 0, center, top//2, OUTLINE_COLOR)
         else:
-            _draw_badge(px, size, plate_color)
-            top = _draw_keyboard_crest(px, size) if style == STYLE_KEYBOARD else 1
-        # 数字在整枚徽章内居中；顶部设备轮廓只占住自己的位置，不再把数字
-        # 整体压到下半区。带轮廓的样式限制字号，保证数字不会顶到轮廓。
-        area_x0, area_x1 = 1, size - 2
-        area_w = area_x1 - area_x0 + 1
-        area_h = size - 2
-        scale = _fit_scale(text, area_w, area_h)
-        if style in (STYLE_HEADSET, STYLE_KEYBOARD):
-            scale = min(scale, max(1, size // 10))
-    else:
-        area_x0 = 0
-        area_w = size
-        area_h = size
-        top = 0
-        scale = _fit_scale(text, area_w, area_h)
+            _fill_round_rect(px, size, center-5, 0, center+5, top-2, 2, tray_art.HEADSET)
+            _fill_round_rect(px, size, center-2, 2, center+2, top, 1, (0,0,0,0))
+        if charging:
+            for y, bits in enumerate(("0011", "0110", "1111", "0110", "0100", "1000")):
+                for x, bit in enumerate(bits):
+                    if bit == "1":
+                        _put(px, size, size-4+x, y, tray_art.BOLT)
 
+    gap = 1
+    scale = _fit_scale(text, size - 2*margin, size - top - margin)
     gw, gh = GLYPH_W * scale, GLYPH_H * scale
-    total_w = n * gw + (n - 1) * gap
-    total_h = gh
-    ox = area_x0 + (area_w - total_w) // 2
-    if style in (STYLE_BADGE, STYLE_HEADSET, STYLE_KEYBOARD):
-        oy = 1 + (area_h - total_h) // 2
-        if oy < top:
-            oy = top
-        if oy + total_h > size - 1:
-            oy = size - 1 - total_h
-    else:
-        oy = (area_h - total_h) // 2
+    ox = (size - len(text) * gw - (len(text)-1) * gap) // 2
+    oy = top + (size - top - margin - gh) // 2
 
     # 逐字画
     for k, ch in enumerate(text):
@@ -339,7 +278,7 @@ def _tray_icon_size() -> int:
 
 
 def make_hicon(text: str, color: tuple[int, int, int],
-               style: str = STYLE_NUMBER) -> int:
+               style: str = STYLE_NUMBER, *, charging=False) -> int:
     """按文字+颜色+形式生成（带缓存的）HICON；失败返回 0。"""
     if style is True:
         style = STYLE_BADGE
@@ -348,13 +287,14 @@ def make_hicon(text: str, color: tuple[int, int, int],
     if style not in STYLES:
         style = STYLE_NUMBER
     size = _tray_icon_size()
-    key = (text, color, style, size)
+    charging = bool(charging and style in tray_art.DEVICES)
+    key = (text, color, style, size, charging)
     if key in _icon_cache:
         _icon_cache.move_to_end(key)
         return _icon_cache[key]
     # One ICO directory header (6) + one directory entry (16). Windows
     # accepts the DIB resource directly. No temporary file or filesystem I/O.
-    resource = build_ico([(size, render_rgba(text, size, color, style))])[22:]
+    resource = build_ico([(size, render_rgba(text, size, color, style, charging=charging))])[22:]
     icon = user32.CreateIconFromResourceEx(resource, len(resource), True,
                                            0x00030000, size, size, 0)
     if not icon:
@@ -377,11 +317,11 @@ if __name__ == "__main__":
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_icon_preview")
     os.makedirs(out, exist_ok=True)
     for text, color, style, name in (
-        ("82", (93, 220, 138), STYLE_NUMBER, "mouse82"),
+        ("82", (93, 220, 138), STYLE_MOUSE, "mouse82"),
         ("70", (93, 220, 138), STYLE_HEADSET, "headset70"),
-        ("9", (255, 107, 107), STYLE_NUMBER, "mouse9"),
+        ("9", (255, 107, 107), STYLE_MOUSE, "mouse9"),
         ("100", (245, 196, 81), STYLE_HEADSET, "headset100"),
-        ("25", (245, 196, 81), STYLE_NUMBER, "mouse25"),
+        ("25", (245, 196, 81), STYLE_MOUSE, "mouse25"),
         ("88", (93, 220, 138), STYLE_KEYBOARD, "keyboard88"),
         ("--", (150, 155, 160), STYLE_NUMBER, "empty"),
     ):

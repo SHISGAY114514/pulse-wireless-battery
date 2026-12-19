@@ -60,6 +60,18 @@ class Reading:
         })
 
 
+def charge_label(row):
+    """Only describe a known state for a present, current battery reading."""
+    if (not row.present or row.stale or row.online is False or
+            (row.level is None and row.voltage is None and not row.display_band)):
+        return ""
+    if row.charging is True:
+        return "正在充电"
+    if row.charging is False:
+        return "已充满" if row.message == "已充满" else "未充电"
+    return ""
+
+
 def receiver_count(rows):
     return len({r.receiver_key or r.key for r in rows if r.present and r.receiver})
 

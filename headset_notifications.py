@@ -10,6 +10,7 @@ from device_adapters import apply_headset_status
 
 _ids = count(1)
 _orders = count(1)
+REPORT_LIFETIME = 90
 
 
 class StopSignal(threading.Event):
@@ -46,7 +47,7 @@ class BatteryListener(threading.Thread):
             if self.stop_event.is_set() or order <= self.order:
                 return False
             changed = (self.latest is None or self.latest[1] != status
-                       or time.monotonic() - self.last_report > 90)
+                       or time.monotonic() - self.last_report >= REPORT_LIFETIME)
             self.latest = (received, status)
             self.order = order
             self.last_report = time.monotonic()
@@ -109,8 +110,11 @@ class BatteryListener(threading.Thread):
                 finally:
                     with self.sample_lock:
                         self.ready.clear()
+                        lost_sample = self.latest is not None
                         self.latest = None
                         self.sample_lock.notify_all()
+                    if lost_sample and self.notify and not self.stop_event.is_set():
+                        self.notify()
                 if self.stop_event.wait(backoff):
                     break
                 backoff = min(30, backoff * 2)
@@ -183,6 +187,17 @@ class HeadsetNotifications:
                 raise hw.HidError("V9 连接已更换")
         listener.query(proto.battery_endpoint(items), order, automatic)
 
+    def next_expiry(self, rows, deadline):
+        """Piggyback on the regular timer. Identical reports extend the deadline."""
+        with self.lock:
+            for row in rows:
+                listener = self.listeners.get(row.key)
+                if (listener and row.subscription == listener.generation
+                        and row.level is not None and not row.stale):
+                    with listener.sample_lock:
+                        deadline = min(deadline, listener.last_report + REPORT_LIFETIME)
+        return deadline
+
     def merge(self, rows):
         changed = []
         with self.lock:
@@ -192,8 +207,12 @@ class HeadsetNotifications:
                     continue
                 with listener.sample_lock:
                     order, sample = listener.order, listener.latest
-                    expired = time.monotonic() - listener.last_report > 90
+                    expired = time.monotonic() - listener.last_report >= REPORT_LIFETIME
                 if not sample or order <= row.report_order:
+                    if ((not sample or expired) and row.subscription == listener.generation
+                            and row.level is not None and not row.stale):
+                        self._mark_stale(row)
+                        changed.append(row)
                     continue
                 received, status = sample
                 before = row.level, row.online, row.charging, row.message, row.stale
@@ -202,8 +221,12 @@ class HeadsetNotifications:
                 if status.online:
                     row.source = "迈从耳机电量报告"
                     if expired:
-                        row.stale, row.charging, row.online = True, None, None
-                        row.message = "上次电量，当前连接状态待确认"
+                        self._mark_stale(row)
                 if before != (row.level, row.online, row.charging, row.message, row.stale):
                     changed.append(row)
         return changed
+
+    @staticmethod
+    def _mark_stale(row):
+        row.stale, row.charging, row.online = True, None, None
+        row.message = "上次电量，当前连接状态待确认"

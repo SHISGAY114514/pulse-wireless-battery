@@ -5,8 +5,7 @@ import queue
 import threading
 import time
 from pathlib import Path
-import tkinter as tk
-from tkinter import ttk
+from readings import charge_label
 import device_service as service
 import tray_common as tc
 import zowie_profiles as profiles
@@ -25,6 +24,7 @@ class Mailbox(queue.Queue):
         self.wake.set()
 
     def bridge(self, view):
+        import tkinter as tk
         while not view.closed:
             self.wake.wait()
             self.wake.clear()
@@ -41,17 +41,6 @@ class Mailbox(queue.Queue):
 class Dashboard(GlassView):
     def __init__(self, root, *, resident=False):
         self.root=root
-        root.title(tc.UI_TITLE)
-        area = ctypes.wintypes.RECT()
-        if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(area), 0):
-            width, height = area.right-area.left-24, area.bottom-area.top-56
-        else:
-            width, height = root.winfo_screenwidth()-32, root.winfo_screenheight()-96
-        root.geometry(f"{min(1200,width)}x{min(800,height)}")
-        root.minsize(min(1000,width), min(720,height))
-        root.configure(bg=BG)
-        window_theme(root)
-        self._widget_theme()
         self.cfg=tc.load_config()
         self.rows=service.initial_readings()
         self.messages = Mailbox()
@@ -76,6 +65,29 @@ class Dashboard(GlassView):
         self.devices_dirty=False
         self.discovery_timer=None
         self.closed=False
+        self.visible = False
+        if root is not None:
+            self._init_panel(root)
+            if not resident:
+                self.draw()
+
+    def _init_panel(self, root):
+        import tkinter as tk
+        from tkinter import ttk
+
+        self.root = root
+        root.dashboard = self
+        root.title(tc.UI_TITLE)
+        area = ctypes.wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(area), 0):
+            width, height = area.right-area.left-24, area.bottom-area.top-56
+        else:
+            width, height = root.winfo_screenwidth()-32, root.winfo_screenheight()-96
+        root.geometry(f"{min(1200,width)}x{min(800,height)}")
+        root.minsize(min(1000,width), min(720,height))
+        root.configure(bg=BG)
+        window_theme(root)
+        self._widget_theme()
         self.visible=root.state()!="withdrawn"
         self.c=tk.Canvas(root,bg=BG,highlightthickness=0,bd=0)
         if height < 720:
@@ -94,19 +106,40 @@ class Dashboard(GlassView):
         root.bind("<Control-comma>",lambda _:self.navigate("settings"))
         root.bind("<Escape>",lambda _:self.navigate("devices"))
         root.protocol("WM_DELETE_WINDOW",self.close)
-        if resident:
+        if self._event_driven:
             root.bind("<<PulseReady>>", self.pump)
-            root.after(0, self._start)
-        else:
-            self.draw()
 
-    def _start(self):
+    def _after(self, delay, callback):
+        # Before the first show the mailbox itself waits for the nearest
+        # deadline. Once Tk exists its event loop owns these same timers.
+        if self.root is None:
+            return time.monotonic() + delay / 1000
+        return self.root.after(delay, callback)
+
+    def run(self):
+        self.refresh()
+        while self.root is None and not self.closed:
+            due = min((t for t in (self.timer, self.discovery_timer) if t is not None),
+                      default=None)
+            wake = self.messages.wake
+            wake.wait(None if due is None else max(0, due - time.monotonic()))
+            wake.clear()
+            self.pump()
+            if self.root is not None or self.closed:
+                break
+            now = time.monotonic()
+            if self.discovery_timer is not None and now >= self.discovery_timer:
+                self.refresh_devices()
+            if self.timer is not None and now >= self.timer:
+                self.scheduled_refresh()
         if not self.closed:
             threading.Thread(target=self.messages.bridge, args=(self,), daemon=True,
                              name="PULSE events").start()
-            self.refresh()
+            self.root.mainloop()
 
     def choose_model(self,row=None):
+        import tkinter as tk
+        from tkinter import ttk
         if self.model_window and self.model_window.winfo_exists():
             self.model_window.lift()
             return
@@ -175,12 +208,22 @@ class Dashboard(GlassView):
     def toggle_auto(self):
         if not self._save(auto_refresh=not self.auto):
             return
-        self.auto = self.cfg["auto_refresh"]
-        if self.notifications:
-            self.notifications.set_enabled(self.auto)
-        self.schedule()
+        self._apply_auto()
         self.draw()
         self.feedback("自动同步已开启" if self.auto else "自动同步已暂停")
+
+    def _apply_auto(self, *, reload_devices=False):
+        was_enabled = self.auto
+        self.auto = self.cfg["auto_refresh"]
+        if self.notifications and self.auto != was_enabled:
+            self.notifications.set_enabled(self.auto)
+            self._sync_reports(draw=False)
+        if reload_devices or (self.auto and not was_enabled):
+            # Reopening the listener creates a new subscription. Don't leave
+            # the old connection's status on screen for a long refresh interval.
+            self.refresh()
+        else:
+            self.schedule()
 
     def toggle_boot(self):
         desired = not tc.is_autostart_enabled()
@@ -195,16 +238,11 @@ class Dashboard(GlassView):
     def reload_config(self):
         previous = self.cfg
         self.cfg = tc.load_config(strict=True)
-        self.auto = self.cfg["auto_refresh"]
-        if self.notifications:
-            self.notifications.set_enabled(self.auto)
         if self.cfg["interval"] != previous["interval"]:
             self.next_refresh = time.monotonic() + self.cfg["interval"]
-        self.schedule()
+        self._apply_auto(reload_devices=self._model_key(previous) != self._model_key(self.cfg))
         if self.visible:
             self.draw()
-        if self._model_key(previous) != self._model_key(self.cfg):
-            self.refresh()
 
     @staticmethod
     def _model_key(cfg):
@@ -218,10 +256,12 @@ class Dashboard(GlassView):
                 self.queued_refresh = True
             return
         if self.timer:
-            self.root.after_cancel(self.timer)
+            if self.root is not None:
+                self.root.after_cancel(self.timer)
             self.timer = None
         if retry_keys is None and self.discovery_timer:
-            self.root.after_cancel(self.discovery_timer)
+            if self.root is not None:
+                self.root.after_cancel(self.discovery_timer)
             self.discovery_timer = None
             self.devices_dirty = False
         self.busy = True
@@ -254,6 +294,7 @@ class Dashboard(GlassView):
         if self.closed or not self.auto or self.busy or self.devices_dirty:
             return
         now = time.monotonic()
+        self._sync_reports()
         if now >= self.next_refresh:
             self.refresh(periodic=True)
         else:
@@ -266,9 +307,9 @@ class Dashboard(GlassView):
     def devices_changed(self):
         self.devices_dirty = True
         self.invalidate = True
-        if self.discovery_timer:
+        if self.discovery_timer and self.root is not None:
             self.root.after_cancel(self.discovery_timer)
-        self.discovery_timer = self.root.after(450, self.refresh_devices)
+        self.discovery_timer = self._after(450, self.refresh_devices)
 
     def refresh_devices(self):
         self.discovery_timer = None
@@ -280,11 +321,15 @@ class Dashboard(GlassView):
 
     def schedule(self):
         if self.timer:
-            self.root.after_cancel(self.timer)
+            if self.root is not None:
+                self.root.after_cancel(self.timer)
             self.timer = None
         if self.auto and not self.closed and not self.busy and not self.devices_dirty:
-            delay = max(1, int((self.recovery.next_due(self.next_refresh)-time.monotonic())*1000 + .999))
-            self.timer = self.root.after(delay, self.scheduled_refresh)
+            due = self.recovery.next_due(self.next_refresh)
+            if getattr(self, "notifications", None):
+                due = self.notifications.next_expiry(self.rows, due)
+            delay = max(1, int((due-time.monotonic())*1000 + .999))
+            self.timer = self._after(delay, self.scheduled_refresh)
 
     def _finish(self):
         self.busy = False
@@ -394,33 +439,53 @@ class Dashboard(GlassView):
                         self.feedback(self.notice)
                 if self.closed:
                     return
-            changed = self.merge_headset_reports(self.rows)
-            if changed:
-                self.recovery.record(changed, time.monotonic())
+            if self._sync_reports():
                 self.schedule()
-                self._publish()
         finally:
             if not self.closed:
                 if not self.messages.empty():
-                    self.root.after_idle(self.pump)
+                    if self.root is None:
+                        self.messages.wake.set()
+                    else:
+                        self.root.after_idle(self.pump)
                 elif not getattr(self, "_event_driven", False):
                     self.root.after(500, self.pump)
+
+    def _sync_reports(self, *, draw=True):
+        changed = self.merge_headset_reports(self.rows)
+        if changed:
+            self.recovery.record(changed, time.monotonic())
+            self.headset_fresh = any(r.kind == "headset" and r.level is not None and not r.stale
+                                     and r.sampled_at >= getattr(self, "scan_started", 0) for r in self.rows)
+            self._publish(draw=draw)
+        return changed
 
     def merge_headset_reports(self, rows):
         notifications = getattr(self, "notifications", None)
         if not notifications:
             return []
+        changed = {}
         for row in rows:
-            if self.auto and row.subscription and row.protocol == "mchose-headset":
-                generation = notifications.generation(row.key)
-                if generation != row.subscription:
-                    row.subscription = row.report_order = 0
-                    row.sampled_at = 0
-                    row.level = row.raw_level = row.online = row.charging = None
-                    row.message = "等待当前连接的电量报告"
-        return notifications.merge(rows) if self.auto else []
+            if not row.subscription or row.protocol != "mchose-headset":
+                continue
+            if not self.auto:
+                if row.level is not None and not row.stale:
+                    row.stale, row.charging, row.online = True, None, None
+                    row.message = "自动同步已暂停，显示上次电量"
+                    changed[row.key] = row
+            elif notifications.generation(row.key) != row.subscription:
+                row.subscription = row.report_order = 0
+                row.sampled_at, row.stale = 0, False
+                row.level = row.raw_level = row.online = row.charging = None
+                row.message = "等待当前连接的电量报告"
+                changed[row.key] = row
+        if self.auto:
+            changed.update((row.key, row) for row in notifications.merge(rows))
+        return list(changed.values())
 
     def details(self,row):
+        import tkinter as tk
+        from tkinter import ttk
         if self.details_window and self.details_window.winfo_exists():
             self.details_window.destroy()
         win=tk.Toplevel(self.root)
@@ -473,6 +538,12 @@ class Dashboard(GlassView):
         self.details_window.title(row.name+" · 连接详情")
         lines=[f"设备标识：{row.usb_id}",f"连接方式：{row.connection}",
                f"数据来源：{row.source or '无电量数据'}"]
+        charge = charge_label(row)
+        if charge:
+            lines.append("充电状态：" + charge)
+        elif row.available and not row.stale:
+            lines.append("充电状态：接收器未提供可靠标记" if row.protocol == "zowie"
+                         else "充电状态：未知")
         if row.firmware:
             lines.append("固件："+row.firmware)
         if row.verification:
@@ -505,6 +576,8 @@ class Dashboard(GlassView):
 
     def close(self):
         """The title-bar close button hides the panel; the application stays alive."""
+        if self.root is None:
+            return
         if not self.tray or not self.tray.icons_added:
             self.notice="托盘尚未就绪，请稍后重试"
             self.draw()
@@ -521,39 +594,50 @@ class Dashboard(GlassView):
     def show(self):
         if self.closed:
             return
-        mapped = self.root.winfo_ismapped()
+        if self.root is None:
+            discovery_due = self.discovery_timer
+            self._init_panel(_new_window(hidden=True))
+            self.timer = self.discovery_timer = None
+            if discovery_due is not None:
+                delay = max(1, round((discovery_due - time.monotonic()) * 1000))
+                self.discovery_timer = self.root.after(delay, self.refresh_devices)
+            self.schedule()
         self.root.deiconify()
         self.visible=True
         self.root.lift()
         self.root.focus_force()
-        if mapped:
-            self.draw()
 
     def exit_app(self):
         if self.closed:
             return
-        self._stop_motion()
+        if self.root is not None:
+            self._stop_motion()
         self.closed=True
         self.messages.wake.set()
-        if self.timer:
-            self.root.after_cancel(self.timer)
-        if self.discovery_timer:
-            self.root.after_cancel(self.discovery_timer)
         if self.tray:
             self.tray.shutdown()
-        self.root.destroy()
+        if self.root is not None:
+            for timer in (self.timer, self.discovery_timer):
+                if timer:
+                    self.root.after_cancel(timer)
+            self.root.destroy()
 
-def build_ui(start_hidden=False):
+
+def _new_window(hidden=False):
+    import tkinter as tk
+    root = tk.Tk()
+    if hidden:
+        root.withdraw()
+    icon = Path(__file__).with_name("pulse.ico")
+    if icon.exists():
+        root.iconbitmap(str(icon))
+    return root
+
+
+def build_dashboard(start_hidden=False):
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Pulse.WirelessBattery.Desktop")
         ctypes.windll.user32.SetProcessDPIAware()
     except (OSError,AttributeError):
         pass
-    root=tk.Tk()
-    if start_hidden:
-        root.withdraw()
-    icon=Path(__file__).with_name("pulse.ico")
-    if icon.exists():
-        root.iconbitmap(str(icon))
-    root.dashboard=Dashboard(root, resident=True)
-    return root
+    return Dashboard(None if start_hidden else _new_window(), resident=True)

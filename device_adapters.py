@@ -102,6 +102,8 @@ def read_generic(interfaces, group):
         row.voltage = result.voltage_mv / 1000 if result.voltage_mv else None
         row.source = result.source
         row.message = "已读取设备电量" if row.level is not None else "仅读取设备电压"
+        if result.status == "full":
+            row.message = "已充满"
         row.attempts.append(result.detail)
         row.protocol = row.protocol or "standard-hid"
     else:

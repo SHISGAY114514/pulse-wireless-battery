@@ -6,12 +6,30 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
-from glass_renderer import GlassRenderer
+from glass_renderer import GlassRenderer, bake_panel
 
 
 class GlassRendererTests(unittest.TestCase):
     def setUp(self):
         self.renderer = GlassRenderer()
+
+    def test_default_panel_precomputed_pixels_match_full_renderer(self):
+        with TemporaryDirectory() as temp:
+            bake_panel(temp)
+            with patch("glass_renderer._PREVIEWS", Path(temp)):
+                fast = GlassRenderer()
+            for variant in ("zowie-u2-ew", "zowie-ec2-dw"):
+                actual = fast.device("mouse", size=210, variant=variant)
+                expected = self.renderer.device("mouse", size=210, variant=variant)
+                self.assertEqual(actual.tobytes(), expected.tobytes())
+            self.assertFalse(fast._device_sources)
+            self.assertEqual(fast.background(1200, 800).tobytes(),
+                             self.renderer.background(1200, 800).tobytes())
+            for accent in ("#087F79", "#B64758"):
+                self.assertEqual(fast.device("headset", 210, accent).tobytes(),
+                                 self.renderer.device("headset", 210, accent).tobytes())
+            fast.device("mouse", size=330, variant="zowie-u2-ew")
+            self.assertIn("zowie-u2-ew", fast._device_sources)
 
     def assert_antialiased_alpha(self, image):
         self.assertEqual(image.mode, "RGBA")
@@ -34,7 +52,7 @@ class GlassRendererTests(unittest.TestCase):
                     self.assertEqual(image.getpixel((23, 15))[3], 255)
 
     def test_icons_keep_transparent_antialiased_strokes_at_small_and_large_sizes(self):
-        for kind in ("devices", "settings", "wave", "refresh"):
+        for kind in ("devices", "settings", "wave", "refresh", "mouse", "headset", "bolt"):
             for size in (16, 20, 48):
                 with self.subTest(kind=kind, size=size):
                     image = self.renderer.icon(kind, size=size)
@@ -42,6 +60,15 @@ class GlassRendererTests(unittest.TestCase):
                     self.assert_antialiased_alpha(image)
                     self.assertEqual(image.getpixel((0, 0))[3], 0)
                     self.assertIs(image, self.renderer.icon(kind, size=size))
+
+    def test_device_category_silhouettes_remain_distinct_without_color(self):
+        mouse = self.renderer.icon("mouse", size=18).getchannel("A")
+        headset = self.renderer.icon("headset", size=18).getchannel("A")
+        # Wheel and open ear space are visually opposite in the same location.
+        self.assertGreater(mouse.getpixel((9, 6)), 180)
+        self.assertLess(headset.getpixel((9, 6)), 10)
+        self.assertGreater(headset.getpixel((3, 12)), 180)
+        self.assertLess(headset.getpixel((9, 15)), 10)
 
     @staticmethod
     def outer_edges(image):

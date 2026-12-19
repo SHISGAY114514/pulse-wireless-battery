@@ -2,7 +2,7 @@
 import ctypes
 import sys
 from ctypes import wintypes
-from typing import Optional
+from tray_art import level_color
 import hid_win as hw
 import tray_common as tc
 
@@ -122,15 +122,7 @@ class TrayApp:
         self.msg_quit = USER32.RegisterWindowMessageW(tc.MSG_QUIT)
         self.msg_reload = USER32.RegisterWindowMessageW(tc.MSG_RELOAD)
 
-    @staticmethod
-    def _color(level: Optional[int]) -> tuple[int, int, int]:
-        if level is None:
-            return (150, 155, 160)
-        if level >= 60:
-            return (93, 220, 138)
-        if level >= 30:
-            return (245, 196, 81)
-        return (255, 107, 107)
+    _color = staticmethod(level_color)
 
     def _nid(self, uID: int):
         nid = NOTIFYICONDATAW()

@@ -1,5 +1,6 @@
 """Build a verified portable ZIP from an explicit list of public artifacts."""
 
+import argparse
 import hashlib
 from pathlib import Path
 import posixpath
@@ -36,10 +37,10 @@ def portable_markdown(name, data, names, tag):
     return re.sub(r"\]\(([^\s)]+)\)", rewrite, data.decode("utf-8")).encode("utf-8")
 
 
-def main():
+def main(output_dir=None):
     repo = Path(__file__).resolve().parent.parent
-    release = repo / "release"
-    release.mkdir(exist_ok=True)
+    release = Path(output_dir).resolve() if output_dir else repo / "release"
+    release.mkdir(parents=True, exist_ok=True)
     exe = repo / "dist" / "PULSE.exe"
     files = {"PULSE.exe": exe}
     for name in ("README.md", "LICENSE", "NOTICE.md", "CHANGELOG.md", "CONTRIBUTING.md"):
@@ -48,6 +49,7 @@ def main():
         "ARCHITECTURE.md",
         "OPTIMIZATION.md",
         "UI_DESIGN.md",
+        "tray-icons.png",
         "DEVICE_ARTWORK.md",
         "THIRD_PARTY_LICENSES.txt",
         "VALIDATION.md",
@@ -88,4 +90,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", type=Path, help="Defaults to the repository release directory")
+    main(parser.parse_args().output_dir)

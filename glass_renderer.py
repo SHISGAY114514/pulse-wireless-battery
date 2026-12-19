@@ -16,6 +16,28 @@ from PIL import Image, ImageColor, ImageDraw, ImageFilter
 _LANCZOS = Image.Resampling.LANCZOS
 _SUPERSAMPLE = 4
 _DEVICE_ASSETS = {"zowie-ec2-dw": "zowie-ec2-dw.png", "zowie-u2-ew": "zowie-u2-ew.png"}
+_DEFAULT_PANEL = (1200, 800)
+_DEFAULT_ART = 210
+_DEFAULT_ACCENT = "#087F79"
+_PREVIEWS = Path(__file__).resolve().parent / "assets" / "panel"
+
+
+def bake_panel(directory):
+    """Build lossless copies of the exact pixels used by the default layout."""
+    renderer = GlassRenderer()
+    renderer._previews = None
+    images = {"background": renderer.background(*_DEFAULT_PANEL),
+              "headset": renderer.device("headset", _DEFAULT_ART, _DEFAULT_ACCENT)}
+    for variant in _DEVICE_ASSETS:
+        images[variant] = renderer.device("mouse", _DEFAULT_ART, variant=variant)
+        if variant not in renderer._device_sources:
+            raise ValueError(f"Missing product artwork: {variant}")
+    paths = []
+    for name, image in images.items():
+        path = Path(directory) / f"{name}.png"
+        image.save(path)
+        paths.append(str(path))
+    return paths
 
 
 def _dimensions(width, height=None):
@@ -92,6 +114,7 @@ class GlassRenderer:
     """Create RGB backgrounds and RGBA panels/art with bounded LRU caches."""
 
     def __init__(self, *, device_asset_dir=None):
+        self._previews = _PREVIEWS if device_asset_dir is None and _PREVIEWS.is_dir() else None
         self._background_size = None
         self._background_image = None
         self._panel_source = None
@@ -103,6 +126,16 @@ class GlassRenderer:
                                   else Path(__file__).resolve().parent / "assets" / "devices")
         self._shapes = OrderedDict()
         self._icons = OrderedDict()
+
+    def _preview(self, key, size, mode="RGBA"):
+        if self._previews:
+            try:
+                with Image.open(self._previews / f"{key}.png") as image:
+                    if image.size == size and image.mode == mode:
+                        return image.copy()
+            except (OSError, ValueError, Image.DecompressionBombError):
+                pass
+        return None
 
     def shape(self, w, h, radius=18, fill=None, outline=None, width=1,
               kind="rounded", start=0, extent=360, inset=0):
@@ -150,12 +183,12 @@ class GlassRenderer:
     def icon(self, kind, size=20, color="#087F79"):
         """Return a 4x-antialiased line icon with rounded stroke caps and joins.
 
-        Supported names are ``devices``, ``settings``, ``wave`` and ``refresh``.
+        Navigation, device categories and charging share a 24-unit grid.
         Icons are cached up to 96 entries / 2 MiB and contain no background.
         """
         size, _ = _dimensions(size)
         kind, color = str(kind).lower(), _rgba(color)
-        if kind not in ("devices", "settings", "wave", "refresh"):
+        if kind not in ("devices", "settings", "wave", "refresh", "mouse", "headset", "bolt"):
             raise ValueError("Unknown icon kind: " + kind)
         key = (kind, size, color)
         cached = _cached(self._icons, key)
@@ -177,7 +210,17 @@ class GlassRenderer:
             for x, y in scaled:
                 draw.ellipse((x - half, y - half, x + half, y + half), fill=color)
 
-        if kind == "devices":
+        if kind == "mouse":
+            draw.rounded_rectangle(box((5, 1.5, 19, 22.5)), radius=7 * scale,
+                                   outline=color, width=max(1, round(2 * scale)))
+            rounded_line([(12, 6.5), (12, 10)], 2.4)
+        elif kind == "headset":
+            draw.arc(box((2, 2, 22, 22)), 165, 375, fill=color, width=max(1, round(2 * scale)))
+            for x in (2, 16):
+                draw.rounded_rectangle(box((x, 11, x + 6, 21)), radius=2.4 * scale, fill=color)
+        elif kind == "bolt":
+            draw.polygon(box((14.5, 1, 3.5, 14, 10.8, 14, 9.5, 23, 20.5, 10, 13.2, 10)), fill=color)
+        elif kind == "devices":
             for x, y in ((4.2, 4.2), (13.3, 4.2), (4.2, 13.3), (13.3, 13.3)):
                 draw.rounded_rectangle(box((x, y, x + 6.5, y + 6.5)), radius=1.7 * scale,
                                        outline=color, width=max(1, round(1.65 * scale)))
@@ -213,6 +256,11 @@ class GlassRenderer:
         self._panels.clear()
         self._panel_source = None
         target = (w, h)
+        if target == _DEFAULT_PANEL:
+            preview = self._preview("background", target, "RGB")
+            if preview is not None:
+                self._background_image, self._background_size = preview, target
+                return preview
         # Bound transient memory for the diffuse backdrop. Foreground type,
         # product artwork, panels and their contours stay at native resolution.
         scale = min(1., 1440 / max(w, h))
@@ -393,12 +441,16 @@ class GlassRenderer:
         kind = str(kind).lower()
         variant = variant if kind == "mouse" and variant in _DEVICE_ASSETS else None
         if variant is not None:
+            key = (variant, size)
+            cached = _cached(self._devices, key)
+            if cached is not None:
+                return cached
+            if size == _DEFAULT_ART:
+                preview = self._preview(variant, (size, size))
+                if preview is not None:
+                    return _remember(self._devices, key, preview, 32, 16 * 1024 * 1024)
             source = self._device_source(variant)
             if source is not None:
-                key = (variant, size)
-                cached = _cached(self._devices, key)
-                if cached is not None:
-                    return cached
                 ratio = size / max(source.size)
                 fitted_size = tuple(max(1, round(side * ratio)) for side in source.size)
                 fitted = source.convert("RGBa").resize(fitted_size, _LANCZOS).convert("RGBA")
@@ -414,6 +466,10 @@ class GlassRenderer:
         cached = _cached(self._devices, key)
         if cached is not None:
             return cached
+        if kind == "headset" and size == _DEFAULT_ART and accent == _DEFAULT_ACCENT:
+            preview = self._preview("headset", (size, size))
+            if preview is not None:
+                return _remember(self._devices, key, preview, 32, 16 * 1024 * 1024)
         # The artwork uses 200 logical units, rendered at 4x final size.
         scale = size * _SUPERSAMPLE / 200
         dim = size * _SUPERSAMPLE
@@ -464,10 +520,10 @@ class GlassRenderer:
             outer = _curve((96, 31), [(65, 31, 60, 53, 57, 83), (51, 120, 53, 146, 63, 157)], scale)
             draw.line(outer, fill=(255, 255, 255, 237), width=max(1, round(2.1 * scale)), joint="curve")
             seam = _curve((57, 87), [(79, 91, 120, 91, 143, 85)], scale)
-            draw.line(seam, fill=(130, 149, 158, 134), width=max(1, round(.85 * scale)))
-            line(draw, [(100, 31), (100, 84)], (130, 149, 158, 160), .8)
-            draw.rounded_rectangle(box((94, 46, 106, 74)), radius=6 * scale, fill=(102, 118, 126, 255))
-            draw.rounded_rectangle(box((96, 47, 104, 73)), radius=4 * scale, fill=(172, 186, 193, 255))
+            draw.line(seam, fill=(105, 124, 134, 190), width=max(1, round(1.3 * scale)))
+            line(draw, [(100, 31), (100, 89)], (105, 124, 134, 190), 1.3)
+            draw.rounded_rectangle(box((93, 45, 107, 75)), radius=7 * scale, fill=(43, 61, 73, 255))
+            draw.rounded_rectangle(box((95, 47, 105, 73)), radius=5 * scale, fill=(80, 99, 112, 255))
             for yy in range(51, 70, 4):
                 line(draw, [(97, yy), (103, yy)], (221, 230, 235, 190), .7)
             draw.ellipse(box((97.5, 101, 102.5, 106)), fill=(*color, 210))
@@ -478,31 +534,31 @@ class GlassRenderer:
             draw.line(edge, fill=(*color, 135), width=max(1, round(1.4 * scale)))
             art = art.rotate(-17, resample=Image.Resampling.BICUBIC)
         elif kind in ("headset", "headphone", "headphones"):
-            band = Image.new("L", (dim, dim))
-            bd = ImageDraw.Draw(band)
-            bd.arc(box((41, 28, 159, 165)), 176, 364, fill=255, width=max(1, round(17 * scale)))
-            metal(band, brightness=-5)
+            # Dark cushions keep the open headphone silhouette legible on pale
+            # glass. Shade both earcups and the arch in a single material pass.
+            shell = Image.new("L", (dim, dim))
+            mask = ImageDraw.Draw(shell)
+            mask.arc(box((36, 23, 164, 161)), 167, 373, fill=255, width=max(1, round(14 * scale)))
+            for left in (28, 139):
+                mask.rounded_rectangle(box((left, 94, left + 33, 157)), radius=16 * scale, fill=255)
+            metal(shell, brightness=-10)
             draw = ImageDraw.Draw(art)
-            draw.arc(box((44, 31, 156, 162)), 180, 360, fill=(255, 255, 255, 230), width=max(1, round(2 * scale)))
-            draw.arc(box((55, 42, 145, 158)), 192, 348, fill=(122, 139, 149, 255), width=max(1, round(5 * scale)))
-            for left in (35, 136):
-                draw.rounded_rectangle(box((left + 5, 95, left + 22, 145)), radius=8 * scale,
-                                       fill=(140, 156, 165, 255))
-                pad = Image.new("L", (dim, dim))
-                ImageDraw.Draw(pad).rounded_rectangle(box((left, 103, left + 29, 161)), radius=13 * scale, fill=255)
-                metal(pad, brightness=3)
-                draw = ImageDraw.Draw(art)
-                draw.rounded_rectangle(box((left, 103, left + 29, 161)), radius=13 * scale,
-                                       outline=(255, 255, 255, 235), width=max(1, round(scale)))
-                inner = left + 22 if left == 35 else left - 1
-                draw.rounded_rectangle(box((inner, 110, inner + 8, 156)), radius=4 * scale,
-                                       fill=(100, 119, 129, 255))
-                line(draw, [(left + 7, 114), (left + 7, 143)], (255, 255, 255, 185), 1.3)
-            draw.ellipse(box((145, 146, 149, 150)), fill=(*color, 230))
-            mic = _curve((46, 149), [(43, 171, 63, 179, 85, 170)], scale)
-            draw.line(mic, fill=(114, 135, 145, 255), width=max(1, round(3 * scale)), joint="curve")
-            draw.rounded_rectangle(box((78, 164, 94, 172)), radius=4 * scale, fill=(149, 167, 177, 255))
-            line(draw, [(81, 166), (89, 166)], (230, 242, 247, 255), .9)
+            draw.arc(box((36, 23, 164, 161)), 180, 360, fill="#879BA6", width=max(1, round(scale)))
+            draw.arc(box((39, 26, 161, 158)), 180, 354, fill="white", width=max(1, round(2 * scale)))
+            draw.arc(box((44, 31, 156, 153)), 178, 362, fill="#394956", width=max(1, round(7 * scale)))
+            draw.arc(box((47, 34, 153, 150)), 206, 334, fill="#637482", width=max(1, round(2 * scale)))
+            for left, pad, glint in ((28, 52, 33), (139, 128, 152)):
+                draw.rounded_rectangle(box((left, 94, left + 33, 157)), radius=16 * scale,
+                                       outline="#94A7B0", width=max(1, round(scale)))
+                draw.rounded_rectangle(box((pad, 92, pad + 20, 159)), radius=9 * scale, fill="#2E3D49")
+                draw.rounded_rectangle(box((pad + 2, 93, pad + 16, 156)), radius=7 * scale, fill="#495A68")
+                line(draw, [(pad + 5, 102), (pad + 5, 142)], "#687887", 1.4)
+                line(draw, [(glint, 111), (glint, 140)], (255, 255, 255, 205), 1.5)
+            draw.ellipse(box((155, 139, 160, 144)), fill=(*color, 230))
+            mic = _curve((41, 142), [(41, 164, 55, 175, 84, 170)], scale)
+            draw.line(mic, fill="#425564", width=max(1, round(3.5 * scale)), joint="curve")
+            draw.rounded_rectangle(box((78, 165, 96, 174)), radius=4.5 * scale, fill="#354754")
+            line(draw, [(81, 167), (90, 167)], "#8095A0", 1)
         elif kind == "keyboard":
             # Slightly oblique projection keeps every individual key readable.
             points = [(29, 77), (166, 66), (185, 132), (43, 149)]

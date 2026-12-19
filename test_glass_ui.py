@@ -137,6 +137,42 @@ class GlassDashboardTests(unittest.TestCase):
                       if canvas.type(item) == "text" and canvas.itemcget(item, "text") == "100"]
             self.assertEqual(colors, [INK])
 
+    def test_charging_badges_are_static_per_device_and_keep_the_art_and_percentage(self):
+        mouse = self.reading("mouse", level=17, protocol="zowie-ew", model="U2-EW", charging=True)
+        headset = self.reading("v9", "headset", level=17, charging=False)
+        self.view.rows = [mouse, headset]
+        for row in (mouse, headset):
+            with self.subTest(kind=row.kind):
+                mouse.charging = row is mouse
+                headset.charging = row is headset
+                self.view.draw()
+                self.assertEqual(self.texts().count("17"), 2)
+                self.assertEqual(self.texts().count("正在充电"), 1)
+                self.assertEqual(self.texts().count("未充电"), 1)
+                badge, = self.view.c.find_withtag("charging")
+                x, y, right, bottom = self.view.c.bbox(badge)
+                left, top, edge, base = self.region("card_" + row.key)["box"]
+                self.assertTrue(left < x < right < edge)
+                self.assertTrue(top + 65 < y < bottom < base - 189)
+                self.assertIsNone(self.view._animation)
+                self.assert_image_references_match_canvas()
+        mouse.charging = True
+        self.view.draw()
+        self.assertEqual(len(self.view.c.find_withtag("charging")), 2)
+
+    def test_unknown_stale_and_full_reports_never_light_the_charging_badge(self):
+        self.view.rows = [
+            self.reading("cached", level=80, charging=True, stale=True),
+            self.reading("wired", level=80, connection="USB 有线"),
+            self.reading("full", "headset", level=100, charging=False, message="已充满"),
+        ]
+        self.view.draw()
+        self.assertFalse(self.view.c.find_withtag("charging"))
+        self.assertNotIn("正在充电", self.texts())
+        self.assertNotIn("未充电", self.texts())
+        self.assertIn("已充满", self.texts())
+        self.assertIn("非当前值", self.texts())
+
     def test_ec2_dw_art_requires_the_exact_resolved_zowie_model(self):
         for model in zowie_profiles.MODEL_CHOICES:
             with self.subTest(model=model):
@@ -231,6 +267,18 @@ class GlassDashboardTests(unittest.TestCase):
         self.view.visible = True
         self.view._ensure_motion()
         self.assertIsNone(self.view._animation)
+
+    def test_first_map_waits_for_real_canvas_size_before_painting(self):
+        event = SimpleNamespace(widget=self.root)
+        with (patch.object(self.view, "draw") as draw,
+              patch.object(self.view.c, "winfo_width", return_value=1) as width):
+            self.view._mapped(event)
+            self.view._mapped(event)
+            draw.assert_not_called()
+            width.return_value = 1200
+            self.view.resize(event)
+            draw.assert_called_once()
+            self.assertFalse(self.view._map_pending)
 
     def test_notice_shows_timed_toast_without_redraw_extending_its_lifetime(self):
         self.view.visible = True

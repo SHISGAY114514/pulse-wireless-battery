@@ -4,12 +4,10 @@ from __future__ import annotations
 import ctypes
 import time
 from collections import OrderedDict
-from tkinter import ttk, font as tkfont
-from PIL import ImageTk
 
 import device_service as service
 import tray_common as tc
-from glass_renderer import GlassRenderer
+from readings import charge_label
 
 BG = '#E6EDF0'
 SIDEBAR = '#EAF0F1'
@@ -62,6 +60,9 @@ def window_theme(window):
 
 class GlassView:
     def _init_glass(self):
+        # Tray-only sessions need no Tcl interpreter or Pillow renderer.
+        from glass_renderer import GlassRenderer
+
         self.renderer = GlassRenderer()
         self._photos = OrderedDict()
         self._photo_bytes = 0
@@ -83,6 +84,7 @@ class GlassView:
         self._previous_levels = {}
         self._last_busy = False
         self._release_timer = None
+        self._map_pending = False
         self._toast_timer = None
         self._toast_until = 0
         self._toast_text = ''
@@ -104,6 +106,8 @@ class GlassView:
         self.root.bind('<Destroy>', self._destroyed, add='+')
 
     def _widget_theme(self):
+        from tkinter import ttk
+
         style = ttk.Style(self.root)
         style.theme_use('clam')
         style.configure('Pulse.TCombobox',fieldbackground=SURFACE,background=LINE,
@@ -130,6 +134,8 @@ class GlassView:
         while size > 10:
             key = (size,'bold')
             if key not in self._fonts:
+                from tkinter import font as tkfont
+
                 self._fonts[key] = tkfont.Font(root=self.root,family='Microsoft YaHei UI',size=-size,weight='bold')
             if self._fonts[key].measure(value) <= width:
                 break
@@ -139,6 +145,8 @@ class GlassView:
     def _photo(self, image):
         key = id(image)
         if key not in self._photos:
+            from PIL import ImageTk
+
             self._photos[key] = (image, ImageTk.PhotoImage(image,master=self.root))
             self._photo_bytes += image.width*image.height*4
             while len(self._photos)>1 and (len(self._photos)>80 or self._photo_bytes>48*1024*1024):
@@ -221,6 +229,9 @@ class GlassView:
         return self._image(self.renderer.icon(kind,size=20,color=color),x,y)
 
     def resize(self,_event):
+        if self._map_pending:
+            self._draw_mapped()
+            return
         if self.resize_timer:
             self.root.after_cancel(self.resize_timer)
         if self.visible:
@@ -236,6 +247,9 @@ class GlassView:
 
     def draw(self):
         if self.closed or (getattr(self, "_event_driven", False) and not self.visible):
+            return
+        if self._map_pending or (getattr(self, "_event_driven", False)
+                                 and self.c.winfo_width() <= 1):
             return
         if self.resize_timer:
             self.root.after_cancel(self.resize_timer)
@@ -379,9 +393,17 @@ class GlassView:
         self.draw()
         self._enter_page()
 
-    def device_art(self,x,y,kind,accent=CYAN,scale=1,*,variant=None):
+    def device_art(self,x,y,kind,accent=CYAN,scale=1,*,variant=None,charging=False):
         size=round(184*scale)
         self._image(self.renderer.device(kind,size=size,accent=accent,variant=variant),x-size/2,y-size/2)
+        if charging:
+            # Separate, static layers keep the cached product art unchanged.
+            diameter = min(42, max(32, round(size * .20)))
+            cx, cy = x + size * (.23 if kind == 'mouse' else .31), y + size * .25
+            self._shape(cx-diameter/2,cy-diameter/2,diameter,diameter,kind='ellipse',
+                        fill=CYAN,outline='white',width=2)
+            bolt = self.renderer.icon('bolt',size=round(diameter*.64),color='white')
+            self._image(bolt,cx-bolt.width/2,cy-bolt.height/2,tags='charging')
 
     def draw_card(self,x,y,w,h,row,index):
         c=self.c
@@ -396,12 +418,17 @@ class GlassView:
         size=self._fit_text(row.name,w-42,17)
         self.text(x+21,y+19,row.name,size,INK,'bold',width=w-42)
         label={'mouse':'鼠标','headset':'耳机','keyboard':'键盘','gamepad':'游戏手柄'}.get(row.kind,row.category or '外设')
-        self.text(x+21,y+49,label,10,MUTED)
+        if row.kind in ('mouse', 'headset'):
+            self._image(self.renderer.icon(row.kind,size=18,color=CYAN),x+20,y+47)
+            self.text(x+43,y+47,label,12,INK,'bold')
+        else:
+            self.text(x+21,y+49,label,10,MUTED)
         connection = {'2.4G 无线':'2.4G','USB 有线':'USB','USB / 连接方式未确认':'连接方式未确认'}.get(row.connection,row.connection)
         self.text(x+w-21,y+49,connection,9,MUTED,anchor='ne',family='Consolas')
         art_size=min(w-52,330,max(150,h-260))
+        charge = charge_label(row)
         self.device_art(x+w/2,y+80+(h-270)/2,row.kind,accent,scale=art_size/184,
-                        variant=device_art_variant(row))
+                        variant=device_art_variant(row),charging=charge=='正在充电')
         number=row.display_band or (str(row.level) if row.level is not None else f'{row.voltage:.2f}' if row.voltage is not None else '—')
         ny=y+h-189
         number_size=42 if row.display_band else 58
@@ -416,7 +443,7 @@ class GlassView:
         note=(f'上次 {time.strftime("%H:%M",time.localtime(row.sampled_at))} · 非当前值' if row.stale and row.sampled_at else
             '上次电量 · 非当前值' if row.stale else
             '缓存电压 · 采样时间未知' if row.protocol=='zowie' and '-CW' not in row.model and row.voltage is not None else
-            '正在充电' if row.charging else '设备原生档位' if row.display_band else
+            '设备原生档位' if row.display_band else
             '剩余电量' if row.level is not None else '设备电压' if row.voltage is not None else '尚未取得电量')
         self.text(x+23,y+h-118,note,10,MUTED)
         bx,by,bw=x+22,y+h-87,w-44
@@ -434,7 +461,7 @@ class GlassView:
             if row.level is not None:
                 self._previous_levels[row.key]=row.level
         c.create_line(x+21,y+h-64,x+w-21,y+h-64,fill='#D5E2E3')
-        state='非当前值' if row.stale else '正在充电' if row.charging else '已同步' if row.available else '等待设备'
+        state='非当前值' if row.stale else charge or ('已同步' if row.available else '等待设备')
         if not row.available:
             if "不匹配" in row.verification:
                 state = "请重新选择型号"
@@ -446,9 +473,13 @@ class GlassView:
                 state = "请选择型号"
             elif "失败" in row.message or row.attempts:
                 state = "未读到电量"
-        dot=accent if row.available else AMBER
+        highlighted = state in ('正在充电', '已充满')
+        dot=CYAN if highlighted else accent if row.available else AMBER
         self._shape(x+23,y+h-39,5,5,fill=dot,kind='ellipse')
-        self.text(x+35,y+h-45,state,10,MUTED)
+        if highlighted:
+            self.text(x+35,y+h-46,state,12,CYAN,'bold')
+        else:
+            self.text(x+35,y+h-45,state,10,MUTED)
         self.button(x+w-92,y+h-51,74,29,'详情  ↗',lambda r=row:self.details(r),color=CYAN,tag='detail_'+row.key)
 
     draw_compact_card=draw_card
@@ -705,11 +736,20 @@ class GlassView:
             if self._release_timer:
                 self.root.after_cancel(self._release_timer)
                 self._release_timer = None
+            # Tk maps the frame before sizing its Canvas. Coalesce map/resize
+            # so we don't paint and retain a full set of wrong-size images.
+            self._map_pending = True
+            self._draw_mapped()
+
+    def _draw_mapped(self):
+        if self.visible and not self.closed and self.c.winfo_width() > 1:
+            self._map_pending = False
             self.draw()
             self._enter_page()
 
     def _unmapped(self,event):
         if event.widget is self.root:
+            self._map_pending = False
             self.visible=False
             self._stop_motion()
             if not self.closed and not self._release_timer:
@@ -719,6 +759,8 @@ class GlassView:
         self._release_timer=None
         if self.closed or self.visible:
             return
+        from glass_renderer import GlassRenderer
+
         self.c.delete("all")
         self._item_photos.clear()
         self._photos.clear()

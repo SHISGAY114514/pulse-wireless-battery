@@ -11,6 +11,7 @@ import tray_app as native
 import win_icon
 import hid_win as hw
 import device_service as service
+from readings import charge_label
 
 U, K = tc.USER32, tc.KERNEL32
 U.CreatePopupMenu.restype = ctypes.c_void_p
@@ -33,13 +34,13 @@ UPDATE_ICONS, STOP_NATIVE = native.WM_APP + 20, native.WM_APP + 21
 
 
 def _icon_style(kind: str) -> str:
-    """鼠标显示独立数字，耳机显示实心胶囊，键盘保留专属徽章。"""
+    """Keep the device silhouette independent of level and charging."""
     if kind == 'headset':
         return win_icon.STYLE_HEADSET
     if kind == 'keyboard':
         return win_icon.STYLE_KEYBOARD
     if kind == 'mouse':
-        return win_icon.STYLE_NUMBER
+        return win_icon.STYLE_MOUSE
     return win_icon.STYLE_BADGE
 
 
@@ -53,6 +54,7 @@ class IconRow:
     voltage: float | None
     display_band: str
     charging: bool | None
+    online: bool | None
     stale: bool
     message: str
     sampled_at: float
@@ -78,22 +80,24 @@ def tooltip(name, info):
 
 def icon_data(row):
     if row is None:
-        return "--", (150,155,160), "尚未发现电量设备，点击打开面板"
+        return "--", (150,155,160), False, "尚未发现电量设备，点击打开面板"
     if row.level is not None:
         glyph = str(row.level)
         color = native.TrayApp._color(row.level)
         info = glyph + "%"
-        if row.stale:
-            color = (140,145,150)
-            info += " · 非当前值"
-        elif row.charging is not None:
-            info += " · " + ("正在充电" if row.charging else
-                             "已充满" if row.message == "已充满" else "未充电")
     else:
         glyph, color = {"高档":("H",(93,220,138)), "中档":("M",(245,196,81)),
                         "低档":("L",(255,107,107))}.get(
                             row.display_band, ("V" if row.voltage is not None else "--", (150,155,160)))
         info = row.display_band or ("" if row.voltage is not None else row.message)
+    state = charge_label(row)
+    if row.stale:
+        color = (140,145,150)
+        info += " · 非当前值"
+    elif state:
+        info += (" · " if info else "") + state
+    elif row.protocol == "zowie-ew" and row.level is not None:
+        info += " · 充电状态未知"
     if row.voltage is not None:
         info += (" · " if info else "") + f"{row.voltage:.2f} V"
         if row.protocol == "zowie" and row.display_band:
@@ -105,7 +109,7 @@ def icon_data(row):
     stamp = row.sampled_at or row.checked_at
     if stamp:
         info += (" · 报告 " if row.sampled_at else " · 查询 ") + time.strftime("%H:%M:%S", time.localtime(stamp))
-    return glyph, color, info
+    return glyph, color, state == "正在充电" and row.kind in ("mouse", "headset"), info
 
 
 class DeviceNotificationFilter(ctypes.Structure):
@@ -136,6 +140,7 @@ def runtime_status():
             "device_count": (bits.value >> 16) & 255,
             "receiver_count": (bits.value >> 24) & 255,
             "icon_count": (bits.value >> 32) & 255,
+            "charging_icon_count": (bits.value >> 56) & 127,
             "auto_refresh": bool(bits.value & 32),
             "autostart": tc.is_autostart_enabled(), "config_path": tc.CONFIG_PATH}
 
@@ -143,7 +148,6 @@ class ResidentTray(native.TrayApp):
     def __init__(self, dashboard):
         super().__init__()
         self.dashboard = dashboard
-        self.root = dashboard.root
         self.stopping = False
         self.icon_ids = set()
         self.applied = {}
@@ -255,12 +259,18 @@ class ResidentTray(native.TrayApp):
 
     def _publish(self, uid, name, style, row):
         try:
-            data = icon_data(row)
-            current = (name, style, data)
-            if self.applied.get(uid) == current and uid in self.icon_ids:
+            glyph, color, charging, info = icon_data(row)
+            visual = (glyph, color, style, charging)
+            category = {"mouse": "鼠标", "headset": "耳机"}.get(style)
+            tip = tooltip(f"{category} · {name}" if category else name, info)
+            current = (visual, tip)
+            previous = self.applied.get(uid)
+            if previous == current and uid in self.icon_ids:
                 return True
             action = native.NIM_MODIFY if uid in self.icon_ids else native.NIM_ADD
-            if self._apply_icon(action, uid, name, style, data):
+            # A new timestamp should change only the tooltip, never the bitmap.
+            tip_only = action == native.NIM_MODIFY and previous and previous[0] == visual
+            if self._apply_icon(action, uid, None if tip_only else visual, tip):
                 self.icon_ids.add(uid)
                 self.applied[uid] = current
                 return True
@@ -278,13 +288,16 @@ class ResidentTray(native.TrayApp):
         if self.hwnd:
             U.PostMessageW(self.hwnd, UPDATE_ICONS, 0, 0)
 
-    def _apply_icon(self, action, uid, name, style, data):
-        glyph, color, info = data
+    def _apply_icon(self, action, uid, visual, tip):
         nid = self._nid(uid)
-        nid.hIcon = win_icon.make_hicon(glyph, color, style)
-        if not nid.hIcon:
-            return False
-        nid.szTip = tooltip(name, info)
+        if visual is None:
+            nid.uFlags = native.NIF_TIP
+        else:
+            glyph, color, style, charging = visual
+            nid.hIcon = win_icon.make_hicon(glyph, color, style, charging=charging)
+            if not nid.hIcon:
+                return False
+        nid.szTip = tip
         return bool(native.SHELL32.Shell_NotifyIconW(action, ctypes.byref(nid)))
 
     def open_ui(self):
@@ -327,6 +340,7 @@ class ResidentTray(native.TrayApp):
             rows = self.pending_rows if hasattr(self.dashboard, "scan_id") else self.dashboard.rows
             return (1 | (2 if self.dashboard.visible else 0)
                     | ((getattr(self.dashboard, "scan_id", 0) & 65535) << 40)
+                    | (min(127, sum(visual[3] for visual, _ in self.applied.values())) << 56)
                     | (512 if getattr(self.dashboard, "scan_error", "") else 0)
                     | (1024 if getattr(self.dashboard, "headset_fresh", False) else 0)
                     | (4 if self.icons_added else 0) | (8 if self.dashboard.busy else 0)
@@ -423,18 +437,18 @@ def run(background=False):
             if not background:
                 tc.post_to_tray(tc.MSG_SHOW)
             return
-        from modern_ui import build_ui
+        from modern_ui import build_dashboard
         from device_discovery import default_session
         from headset_notifications import HeadsetNotifications
-        root = build_ui(start_hidden=background)
-        subscriptions = HeadsetNotifications(root.dashboard.messages.wake.set)
-        subscriptions.set_enabled(root.dashboard.auto)
-        default_session.notifications = root.dashboard.notifications = subscriptions
-        tray = ResidentTray(root.dashboard)
-        root.dashboard.tray = tray
+        dashboard = build_dashboard(start_hidden=background)
+        subscriptions = HeadsetNotifications(dashboard.messages.wake.set)
+        subscriptions.set_enabled(dashboard.auto)
+        default_session.notifications = dashboard.notifications = subscriptions
+        tray = ResidentTray(dashboard)
+        dashboard.tray = tray
         try:
             tray.start()
-            root.mainloop()
+            dashboard.run()
         finally:
             subscriptions.set_enabled(False)
             default_session.notifications = None

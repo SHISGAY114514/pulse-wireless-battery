@@ -8,6 +8,8 @@ import runpy
 from pathlib import Path
 
 version = runpy.run_path(str(Path(SPECPATH) / "version.py"))["VERSION"]
+tray_files = runpy.run_path(str(Path(SPECPATH) / "tray_art.py"))["bake"](workpath)
+panel_files = runpy.run_path(str(Path(SPECPATH) / "glass_renderer.py"))["bake_panel"](workpath)
 parts = tuple(map(int, version.split("."))) + (0,)
 version_info = VSVersionInfo(
     ffi=FixedFileInfo(filevers=parts, prodvers=parts, OS=0x40004, fileType=1, flags=0),
@@ -29,7 +31,8 @@ a = Analysis(
     datas=[('pulse.ico', '.'), ('docs/THIRD_PARTY_LICENSES.txt', 'docs'),
            ('assets/devices/zowie-ec2-dw.png', 'assets/devices'),
            ('assets/devices/zowie-u2-ew.png', 'assets/devices')]
-          + copy_metadata('Pillow'),
+          + [(path, '.') for path in tray_files]
+          + [(path, 'assets/panel') for path in panel_files] + copy_metadata('Pillow'),
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

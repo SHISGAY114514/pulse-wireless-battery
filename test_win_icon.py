@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """Tray icon rendering tests at native notification-area sizes."""
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import tray_art
 from unittest.mock import patch
 
 import win_icon as wi
@@ -51,44 +54,63 @@ class RenderTests(unittest.TestCase):
     def test_same_charge_has_distinct_silhouettes_without_color(self):
         for size in SIZES:
             gray = (150, 150, 150)
-            mouse = wi.render_rgba("9", size, gray, wi.STYLE_NUMBER)
-            headset = wi.render_rgba("9", size, gray, wi.STYLE_HEADSET)
-            self.assertEqual(pixel(mouse, size, 0, size // 2)[3], 0)
-            self.assertEqual(pixel(headset, size, 0, size // 2), (*gray, 255))
-            self.assertEqual(pixel(headset, size, size // 2, 0)[3], 0)
-            alpha = headset[3::4]
-            rows = [alpha[i:i + size] for i in range(0, len(alpha), size)]
-            self.assertEqual(rows, rows[::-1])
-            self.assertTrue(all(row == row[::-1] for row in rows))
+            split = tray_art.header_height(size) * size * 4
+            for charging in (False, True):
+                mouse, headset = (wi.render_rgba("89", size, gray, kind, charging=charging)
+                                  for kind in tray_art.DEVICES)
+                self.assertEqual(mouse[split:], headset[split:])
+                self.assertNotEqual(mouse[3:split:4], headset[3:split:4])
+                self.assertTrue(has_color(mouse[:split], tray_art.MOUSE))
+                self.assertTrue(has_color(headset[:split], tray_art.HEADSET))
+                for icon in (mouse, headset):
+                    self.assertEqual(has_color(icon[:split], tray_art.BOLT), charging)
+                    self.assertFalse(has_color(icon[split:], tray_art.BOLT))
 
     def test_visible_ink_centered_for_percentages_bands_and_unknown(self):
         for size in SIZES:
-            for style in (wi.STYLE_HEADSET, wi.STYLE_NUMBER):
+            for style in (*tray_art.DEVICES, wi.STYLE_NUMBER):
                 heights = []
+                start = tray_art.header_height(size) if style in tray_art.DEVICES else 0
                 for label in ("0", "1", "9", "11", "95", "100", "H", "M", "L", "V", "--", "—"):
                     with self.subTest(size=size, style=style, label=label):
                         data = wi.render_rgba(label, size, GREEN, style)
                         points = []
-                        for y in range(size):
+                        for y in range(start, size):
                             for x in range(size):
                                 _, green, _, alpha = pixel(data, size, x, y)
-                                ink = green < 122 if style == wi.STYLE_HEADSET else green > 153
-                                if alpha > 160 and ink:
+                                if alpha > 135 and green > 103:
                                     points.append((x, y))
                         self.assertTrue(points)
                         xs, ys = zip(*points)
                         self.assertLessEqual(abs(min(xs) + max(xs) - (size - 1)), 1)
-                        self.assertLessEqual(abs(min(ys) + max(ys) - (size - 1)), 1)
+                        self.assertLessEqual(abs(min(ys) + max(ys) - (start + size - 1)), 1)
                         if label.isdigit():
                             heights.append(max(ys) - min(ys) + 1)
                 self.assertGreaterEqual(min(heights), size // 2 - 1)
                 self.assertLessEqual(max(heights) - min(heights), 1)
 
+    def test_packaged_strips_match_dynamic_render_and_skip_pillow(self):
+        with TemporaryDirectory() as temp:
+            tray_art.bake(temp)
+            with patch.object(tray_art, "__file__", str(Path(temp, "tray_art.py"))):
+                for size in SIZES:
+                    tray_art._atlas.cache_clear()
+                    for label, color in (("0", tray_art.RED), ("57", tray_art.AMBER),
+                                         ("100", GREEN), ("--", tray_art.UNKNOWN), ("89", tray_art.STALE)):
+                        for kind, charging in tray_art.HEADERS:
+                            expected = (tray_art._header(size, kind, charging)
+                                        + tray_art._value(size, label, color))
+                            with patch.object(tray_art, "_value", side_effect=AssertionError):
+                                self.assertEqual(wi.render_rgba(label, size, color, kind, charging=charging),
+                                                 expected)
+            tray_art._atlas.cache_clear()
+
     def test_standalone_tray_without_pillow(self):
-        with patch.object(wi, "Image", None):
-            data = wi.render_rgba("100", 16, GREEN, wi.STYLE_HEADSET)
-            self.assertTrue(has_color(data, wi.CAPSULE_INK))
-            self.assertEqual(pixel(data, 16, 0, 8), (*GREEN, 255))
+        with patch.object(tray_art, "render", side_effect=ImportError):
+            for kind in tray_art.DEVICES:
+                data = wi.render_rgba("100", 16, GREEN, kind, charging=True)
+                self.assertTrue(has_color(data, tray_art.BOLT))
+                self.assertTrue(has_color(data, (*GREEN, 255)))
 
     def test_legacy_plate_booleans_map_to_styles(self):
         for size in SIZES:
